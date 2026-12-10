@@ -8,6 +8,8 @@ Usage:
     python -m mkdocs_cdoc.convert src/ --ext .c .h --backup
 """
 
+from __future__ import annotations
+
 import argparse
 import os
 import re
@@ -19,77 +21,90 @@ from .parser import gtkdoc_to_rst
 _BLOCK_COMMENT_RE = re.compile(r"(/\*\*.*?\*/)", re.DOTALL)
 
 
-def convert_file(path, dry_run=False, backup=False):
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        original = f.read()
+def _convert_doc_comment(match: re.Match[str]) -> str:
+    """Convert the comment body while keeping the C comment delimiters."""
+    full_comment = match.group(1)
+    if not full_comment.startswith("/**"):
+        return full_comment
 
-    def convert_match(m):
-        full = m.group(1)
-        if not full.startswith("/**"):
-            return full
-        prefix = full[:3]
-        suffix = full[-2:]
-        inner = full[3:-2]
-        converted = gtkdoc_to_rst(inner)
-        return prefix + converted + suffix
+    opening = full_comment[:3]
+    closing = full_comment[-2:]
+    body = full_comment[3:-2]
+    return opening + gtkdoc_to_rst(body) + closing
 
-    result = _BLOCK_COMMENT_RE.sub(convert_match, original)
 
-    if result == original:
+def convert_file(path, dry_run: bool = False, backup: bool = False) -> bool:
+    """Convert one file; return whether its content changes (even in dry-run)."""
+    with open(path, "r", encoding="utf-8", errors="replace") as source_file:
+        original = source_file.read()
+
+    converted = _BLOCK_COMMENT_RE.sub(_convert_doc_comment, original)
+    if converted == original:
         return False
-
     if dry_run:
         return True
 
     if backup:
         shutil.copy2(path, path + ".bak")
-
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(result)
+    with open(path, "w", encoding="utf-8") as source_file:
+        source_file.write(converted)
     return True
 
 
-def main():
-    p = argparse.ArgumentParser(description="Convert gtk-doc markup to reST in C/C++ doc comments")
-    p.add_argument("path", help="File or directory to convert")
-    p.add_argument(
+def _build_argument_parser() -> argparse.ArgumentParser:
+    """Define the command-line interface for batch conversion."""
+    parser = argparse.ArgumentParser(
+        description="Convert gtk-doc markup to reST in C/C++ doc comments"
+    )
+    parser.add_argument("path", help="File or directory to convert")
+    parser.add_argument(
         "--ext",
         nargs="+",
         default=[".c", ".h", ".cpp", ".hpp"],
         help="File extensions to process (default: .c .h .cpp .hpp)",
     )
-    p.add_argument(
+    parser.add_argument(
         "--dry-run", action="store_true", help="Show what would change without modifying files"
     )
-    p.add_argument("--backup", action="store_true", help="Create .bak files before modifying")
-    args = p.parse_args()
+    parser.add_argument("--backup", action="store_true", help="Create .bak files before modifying")
+    return parser
 
-    target = args.path
-    exts = set(e if e.startswith(".") else f".{e}" for e in args.ext)
 
-    files = []
+def _collect_source_files(target: str, extensions: list[str]) -> list[str]:
+    """Collect matching directory entries, or accept an explicitly named file."""
+    allowed_extensions = {
+        extension if extension.startswith(".") else f".{extension}"
+        for extension in extensions
+    }
     if os.path.isfile(target):
-        files.append(target)
-    elif os.path.isdir(target):
-        for dirpath, _, fnames in os.walk(target):
-            for fn in sorted(fnames):
-                _, ext = os.path.splitext(fn)
-                if ext.lower() in exts:
-                    files.append(os.path.join(dirpath, fn))
-    else:
+        return [target]
+    if not os.path.isdir(target):
         print(f"error: {target} not found", file=sys.stderr)
         sys.exit(1)
 
-    changed = 0
-    for fpath in files:
-        was_changed = convert_file(fpath, dry_run=args.dry_run, backup=args.backup)
-        if was_changed:
-            changed += 1
-            tag = "[dry-run] " if args.dry_run else ""
-            print(f"{tag}converted: {fpath}")
+    source_files = []
+    for directory, _, filenames in os.walk(target):
+        for filename in sorted(filenames):
+            _, extension = os.path.splitext(filename)
+            if extension.lower() in allowed_extensions:
+                source_files.append(os.path.join(directory, filename))
+    return source_files
 
-    total = len(files)
-    print(f"\n{changed}/{total} files {'would be ' if args.dry_run else ''}modified")
+
+def main() -> None:
+    """Run the requested conversion and report the number of changed files."""
+    args = _build_argument_parser().parse_args()
+    source_files = _collect_source_files(args.path, args.ext)
+    changed_count = 0
+
+    for source_path in source_files:
+        if convert_file(source_path, dry_run=args.dry_run, backup=args.backup):
+            changed_count += 1
+            prefix = "[dry-run] " if args.dry_run else ""
+            print(f"{prefix}converted: {source_path}")
+
+    status = "would be " if args.dry_run else ""
+    print(f"\n{changed_count}/{len(source_files)} files {status}modified")
 
 
 if __name__ == "__main__":

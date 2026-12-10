@@ -31,6 +31,7 @@ except ImportError:
 
 
 class SymbolKind(Enum):
+    """Supported kinds of C/C++ symbols and IGT documentation entries."""
     FUNCTION = auto()
     VARIABLE = auto()
     TYPEDEF = auto()
@@ -50,6 +51,7 @@ class SymbolKind(Enum):
 
 @dataclass
 class DocComment:
+    """A documented symbol with declaration details and optional child symbols."""
     name: str
     kind: SymbolKind
     comment: str
@@ -64,6 +66,17 @@ class DocComment:
 _COMMENT_LINE_RE = re.compile(r"^\s*///\s?", re.MULTILINE)
 
 
+_COMMENT_DECORATIONS = {"", "*/", "**/", "/**", "*", "/", "="}
+
+
+def _is_comment_decoration(line: str) -> bool:
+    """Recognize empty lines and comment border decorations."""
+    stripped = line.strip()
+    return stripped in _COMMENT_DECORATIONS or (
+        stripped.startswith("==") and set(stripped) <= {"="}
+    )
+
+
 def _clean_block_comment(raw):
     text = raw
     if text.startswith("/**"):
@@ -76,36 +89,28 @@ def _clean_block_comment(raw):
     lines = text.split("\n")
     cleaned = []
     for line in lines:
-        s = line.lstrip()
-        if s.startswith("* "):
-            cleaned.append(s[2:])
-        elif s.startswith("*"):
-            cleaned.append(s[1:])
+        stripped_line = line.lstrip()
+        if stripped_line.startswith("* "):
+            cleaned.append(stripped_line[2:])
+        elif stripped_line.startswith("*"):
+            cleaned.append(stripped_line[1:])
         else:
             cleaned.append(line)
 
-    # Trim trailing junk: empty lines, stray comment closing markers
-    _JUNK = {"", "*/", "**/", "/**", "*", "/", "="}
-    while cleaned and (
-        cleaned[-1].strip() in _JUNK
-        or cleaned[-1].strip().startswith("==")
-        and set(cleaned[-1].strip()) <= {"="}
-    ):
+    # Remove decorative lines at both boundaries, but keep interior content.
+    while cleaned and _is_comment_decoration(cleaned[-1]):
         cleaned.pop()
-    while cleaned and (
-        cleaned[0].strip() in _JUNK
-        or cleaned[0].strip().startswith("==")
-        and set(cleaned[0].strip()) <= {"="}
-    ):
+    while cleaned and _is_comment_decoration(cleaned[0]):
         cleaned.pop(0)
 
     # Drop interior lines that are just leftover comment decorations
-    cleaned = [ln for ln in cleaned if ln.strip() not in ("/**", "**/")]
+    cleaned = [cleaned_line for cleaned_line in cleaned if cleaned_line.strip() not in ("/**", "**/")]
 
     return textwrap.dedent("\n".join(cleaned)).strip()
 
 
 def clean_comment(raw):
+    """Remove C/C++ comment delimiters and normalize indentation."""
     if raw.lstrip().startswith("///"):
         return _COMMENT_LINE_RE.sub("", raw).strip()
     return _clean_block_comment(raw)
@@ -129,6 +134,7 @@ _GTKDOC_EMPHASIS_RE = re.compile(r"<emphasis>(.+?)</emphasis>")
 
 
 def gtkdoc_to_rst(text):
+    """Translate gtk-doc markup while preserving examples and fenced code."""
     protected = {}
     counter = [0]
 
@@ -182,16 +188,16 @@ def gtkdoc_to_rst(text):
     text = _GTKDOC_PARAM_TEXT_RE.sub(r"``\1``", text)
 
     # 5. Restore all protected blocks
-    for key, val in protected.items():
-        text = text.replace(key, val)
+    for key, protected_text in protected.items():
+        text = text.replace(key, protected_text)
 
     return text
 
 
 def _replace_codeblock(m):
-    lang = m.group(1) or "c"
+    language = m.group(1) or "c"
     code = m.group(2).rstrip()
-    return f"\n```{lang.lower()}\n{code}\n```\n"
+    return f"\n```{language.lower()}\n{code}\n```\n"
 
 
 def _replace_type_ref(m):
@@ -229,13 +235,122 @@ _NOTES_INLINE_RE = re.compile(r"(?:Notes?|NOTES?)\s*:\s*$", re.IGNORECASE)
 def _detect_code_lang(lines):
     """Detect language from code content. $ suggests bash."""
     for line in lines:
-        s = line.strip()
-        if s.startswith("$") or s.startswith("# $"):
+        stripped_line = line.strip()
+        if stripped_line.startswith("$") or stripped_line.startswith("# $"):
             return "bash"
     return "c"
 
 
+def _infer_return_description(returns, doc):
+    """Use the declared return type only when documentation omits it."""
+    # Build return info from signature if not in doc comment
+    # Skip for macros (#define) — they don't have a meaningful return type
+    if (
+        not returns
+        and doc
+        and doc.return_type
+        and doc.kind not in (SymbolKind.MACRO, SymbolKind.MACRO_FUNCTION)
+    ):
+        return_type = doc.return_type.strip()
+        if return_type and return_type != "void":
+            if "*" in return_type:
+                # "char *" -> "Pointer to char"
+                base = return_type.replace("*", "").strip()
+                stars = return_type.count("*")
+                ptr = "Pointer to pointer to" if stars > 1 else "Pointer to"
+                returns = f"{ptr} `{base}`" if base else f"{ptr} void"
+            else:
+                returns = f"`{return_type}`"
+
+    return returns
+
+
+def _append_parameter_table(result_lines, params, param_types, returns):
+    """Append parameter and return information to the Markdown body."""
+    # Build parameter table with Type column
+    if params:
+        has_types = any(parameter_name in param_types for parameter_name in params)
+        result_lines += ["", "**Parameters:**", ""]
+        if has_types:
+            result_lines.append("| Name | Type | Description |")
+            result_lines.append("|------|------|-------------|")
+        else:
+            result_lines.append("| Name | Description |")
+            result_lines.append("|------|-------------|")
+        for parameter_name, parameter_description in params.items():
+            parameter_type = param_types.get(parameter_name, "")
+            if parameter_type:
+                type_display = f"`{parameter_type}`"
+                result_lines.append(f"| `{parameter_name}` | {type_display} | {parameter_description} |")
+            else:
+                if has_types:
+                    result_lines.append(f"| `{parameter_name}` | | {parameter_description} |")
+                else:
+                    result_lines.append(f"| `{parameter_name}` | {parameter_description} |")
+
+    if returns:
+        result_lines += ["", f"**Returns:** {returns}"]
+
+
+def _insert_example_blocks(result_lines, example_blocks):
+    """Insert examples at their original paragraph positions."""
+    # Insert example blocks at their associated paragraph positions
+    # Process in reverse order so insertions don't shift later indices
+    for label, example_lines, paragraph_index in reversed(example_blocks):
+        # Strip leading/trailing blank lines
+        while example_lines and not example_lines[0].strip():
+            example_lines.pop(0)
+        while example_lines and not example_lines[-1].strip():
+            example_lines.pop()
+        if not example_lines:
+            continue
+        has_fence = any(example_line.strip().startswith("```") for example_line in example_lines)
+        marker_lines = [f"<!-- EXAMPLE_START:{label} -->"]
+        if has_fence:
+            marker_lines.extend(example_lines)
+        else:
+            joined = "\n".join(example_lines)
+            language = _detect_code_lang(example_lines)
+            marker_lines.append(f"```{language}")
+            marker_lines.extend(textwrap.dedent(joined).split("\n"))
+            marker_lines.append("```")
+        marker_lines.append("<!-- EXAMPLE_END -->")
+
+        # Insert at the paragraph start so the card floats beside the paragraph
+        insertion_index = min(paragraph_index, len(result_lines))
+        for marker_index, marker_line in enumerate(marker_lines):
+            result_lines.insert(insertion_index + marker_index, marker_line)
+
+
+def _append_prose_sections(result_lines, howto_lines, notes_lines):
+    """Encode HowTo and Notes for the renderer using its marker protocol."""
+    # Emit HowTo and Notes as markers for the renderer
+    _howto_text = "\n".join(howto_lines).strip()
+    _notes_text = "\n".join(notes_lines).strip()
+    if _howto_text or _notes_text:
+        result_lines += ["", "<!-- APPENDIX_START -->"]
+        if _howto_text:
+            result_lines += ["<!-- HOWTO_START -->", _howto_text, "<!-- HOWTO_END -->"]
+        if _notes_text:
+            result_lines += ["<!-- NOTES_START -->", _notes_text, "<!-- NOTES_END -->"]
+        result_lines.append("<!-- APPENDIX_END -->")
+
+
+def _is_rst_field(line: str) -> bool:
+    """Return whether the line begins a recognized reST documentation field."""
+    return any(pattern.match(line) for pattern in (
+        _RST_PARAM_RE, _RST_RETURN_RE, _RST_TYPE_RE, _RST_RTYPE_RE
+    ))
+
+
+def _convert_inline_rst(text: str) -> str:
+    """Convert inline reST references and literals to Markdown code spans."""
+    text = _RST_REF_RE.sub(r"`\1`", text)
+    return _RST_LITERAL_RE.sub(r"`\1`", text)
+
+
 def rst_to_markdown(text, *, doc=None):
+    """Parse reST fields, examples, and prose sections into Markdown."""
     result_lines = []
     params = {}  # name -> description
     param_types = {}  # name -> type (from :type: or doc.params)
@@ -252,9 +367,9 @@ def rst_to_markdown(text, *, doc=None):
 
     # Grab parameter types from the function signature when we have them
     if doc and doc.params:
-        for ptype, pname in doc.params:
-            if pname and ptype:
-                param_types[pname] = ptype
+        for parameter_type, parameter_name in doc.params:
+            if parameter_name and parameter_type:
+                param_types[parameter_name] = parameter_type
 
     def _finalize_section():
         """Finalize the current section before switching to a new one."""
@@ -300,9 +415,9 @@ def rst_to_markdown(text, *, doc=None):
         is_standalone_example = _EXAMPLE_HEADER_RE.match(stripped)
         if not is_standalone_example and stripped.startswith(".. code-block::"):
             is_standalone_example = True
-        inline_match = None
+        inline_example_match = None
         if not is_standalone_example and current_section != "example":
-            inline_match = _EXAMPLE_INLINE_RE.search(stripped)
+            inline_example_match = _EXAMPLE_INLINE_RE.search(stripped)
 
         # --- Handle section transitions ---
 
@@ -311,9 +426,7 @@ def rst_to_markdown(text, *, doc=None):
             if howto_inline and not is_howto:
                 before = stripped[: howto_inline.start()].rstrip()
                 if before:
-                    line_p = _RST_REF_RE.sub(r"`\1`", before)
-                    line_p = _RST_LITERAL_RE.sub(r"`\1`", line_p)
-                    result_lines.append(line_p)
+                    result_lines.append(_convert_inline_rst(before))
             current_section = "howto"
             continue
 
@@ -322,69 +435,43 @@ def rst_to_markdown(text, *, doc=None):
             if notes_inline and not is_notes:
                 before = stripped[: notes_inline.start()].rstrip()
                 if before:
-                    line_p = _RST_REF_RE.sub(r"`\1`", before)
-                    line_p = _RST_LITERAL_RE.sub(r"`\1`", line_p)
-                    result_lines.append(line_p)
+                    result_lines.append(_convert_inline_rst(before))
             current_section = "notes"
             continue
 
-        if is_standalone_example or inline_match:
+        if is_standalone_example or inline_example_match:
             _finalize_section()
             example_counter += 1
             label = f"Example {example_counter}" if example_counter > 1 else "Example"
-            if inline_match and not is_standalone_example:
-                before = stripped[: inline_match.start()].rstrip()
+            if inline_example_match and not is_standalone_example:
+                before = stripped[: inline_example_match.start()].rstrip()
                 if before:
-                    line_p = _RST_REF_RE.sub(r"`\1`", before)
-                    line_p = _RST_LITERAL_RE.sub(r"`\1`", line_p)
-                    result_lines.append(line_p)
+                    result_lines.append(_convert_inline_rst(before))
             current_example = (label, [])
             current_section = "example"
             continue
 
         # --- Collect lines for current section ---
 
-        if current_section == "howto":
-            # End howto on reST field markers
-            if (
-                _RST_PARAM_RE.match(stripped)
-                or _RST_RETURN_RE.match(stripped)
-                or _RST_TYPE_RE.match(stripped)
-                or _RST_RTYPE_RE.match(stripped)
-            ):
+        if current_section in ("howto", "notes"):
+            if _is_rst_field(stripped):
                 _finalize_section()
-                # Fall through
+                # Process the field below rather than treating it as prose.
             else:
-                howto_lines.append(line)
-                continue
-
-        if current_section == "notes":
-            if (
-                _RST_PARAM_RE.match(stripped)
-                or _RST_RETURN_RE.match(stripped)
-                or _RST_TYPE_RE.match(stripped)
-                or _RST_RTYPE_RE.match(stripped)
-            ):
-                _finalize_section()
-            else:
-                notes_lines.append(line)
+                section_lines = howto_lines if current_section == "howto" else notes_lines
+                section_lines.append(line)
                 continue
 
         if current_section == "example":
-            if (
-                _RST_PARAM_RE.match(stripped)
-                or _RST_RETURN_RE.match(stripped)
-                or _RST_TYPE_RE.match(stripped)
-                or _RST_RTYPE_RE.match(stripped)
-            ):
+            if _is_rst_field(stripped):
                 _finalize_section()
             else:
-                ex_lines = current_example[1]
-                has_code = any(ln.strip() for ln in ex_lines)
-                in_fence = (
-                    any(ln.strip().startswith("```") for ln in ex_lines)
-                    and sum(1 for ln in ex_lines if ln.strip().startswith("```")) % 2 == 1
+                example_lines = current_example[1]
+                has_code = any(line_text.strip() for line_text in example_lines)
+                fence_count = sum(
+                    1 for example_line in example_lines if example_line.strip().startswith("```")
                 )
+                in_fence = fence_count % 2 == 1
                 if (
                     has_code
                     and not in_fence
@@ -395,67 +482,59 @@ def rst_to_markdown(text, *, doc=None):
                     _finalize_section()
                     current_paragraph_start = len(result_lines)
                     # Re-check for HowTo/Notes/Example on this line
-                    re_howto = _HOWTO_RE.match(stripped) or _HOWTO_INLINE_RE.search(stripped)
-                    re_notes = _NOTES_RE.match(stripped) or _NOTES_INLINE_RE.search(stripped)
-                    re_ex_s = _EXAMPLE_HEADER_RE.match(stripped)
-                    re_ex_i = _EXAMPLE_INLINE_RE.search(stripped)
-                    if re_howto:
+                    next_howto_match = _HOWTO_RE.match(stripped) or _HOWTO_INLINE_RE.search(stripped)
+                    next_notes_match = _NOTES_RE.match(stripped) or _NOTES_INLINE_RE.search(stripped)
+                    next_example_header = _EXAMPLE_HEADER_RE.match(stripped)
+                    next_inline_example = _EXAMPLE_INLINE_RE.search(stripped)
+                    if next_howto_match:
                         current_section = "howto"
                         if not _HOWTO_RE.match(stripped):
-                            m = _HOWTO_INLINE_RE.search(stripped)
-                            before = stripped[: m.start()].rstrip()
+                            field_match = _HOWTO_INLINE_RE.search(stripped)
+                            before = stripped[: field_match.start()].rstrip()
                             if before:
-                                result_lines.append(
-                                    _RST_LITERAL_RE.sub(r"`\1`", _RST_REF_RE.sub(r"`\1`", before))
-                                )
+                                result_lines.append(_convert_inline_rst(before))
                         continue
-                    elif re_notes:
+                    elif next_notes_match:
                         current_section = "notes"
                         if not _NOTES_RE.match(stripped):
-                            m = _NOTES_INLINE_RE.search(stripped)
-                            before = stripped[: m.start()].rstrip()
+                            field_match = _NOTES_INLINE_RE.search(stripped)
+                            before = stripped[: field_match.start()].rstrip()
                             if before:
-                                result_lines.append(
-                                    _RST_LITERAL_RE.sub(r"`\1`", _RST_REF_RE.sub(r"`\1`", before))
-                                )
+                                result_lines.append(_convert_inline_rst(before))
                         continue
-                    elif re_ex_s or re_ex_i:
+                    elif next_example_header or next_inline_example:
                         example_counter += 1
                         label = f"Example {example_counter}" if example_counter > 1 else "Example"
-                        if re_ex_i and not re_ex_s:
-                            m = re_ex_i
-                            before = stripped[: m.start()].rstrip()
+                        if next_inline_example and not next_example_header:
+                            field_match = next_inline_example
+                            before = stripped[: field_match.start()].rstrip()
                             if before:
-                                result_lines.append(
-                                    _RST_LITERAL_RE.sub(r"`\1`", _RST_REF_RE.sub(r"`\1`", before))
-                                )
+                                result_lines.append(_convert_inline_rst(before))
                         current_example = (label, [])
                         current_section = "example"
                         continue
                     # Fall through to normal processing
                 else:
-                    ex_lines.append(line)
+                    example_lines.append(line)
                     continue
 
         # --- Normal line processing ---
-        m = _RST_PARAM_RE.match(stripped)
-        if m:
-            params[m.group(1)] = m.group(2)
+        field_match = _RST_PARAM_RE.match(stripped)
+        if field_match:
+            params[field_match.group(1)] = field_match.group(2)
             continue
-        m = _RST_TYPE_RE.match(stripped)
-        if m:
-            param_types[m.group(1)] = m.group(2)
+        field_match = _RST_TYPE_RE.match(stripped)
+        if field_match:
+            param_types[field_match.group(1)] = field_match.group(2)
             continue
-        m = _RST_RETURN_RE.match(stripped)
-        if m:
-            returns = m.group(1)
+        field_match = _RST_RETURN_RE.match(stripped)
+        if field_match:
+            returns = field_match.group(1)
             continue
         if _RST_RTYPE_RE.match(stripped):
             continue
 
-        line = _RST_REF_RE.sub(r"`\1`", line)
-        line = _RST_LITERAL_RE.sub(r"`\1`", line)
-        result_lines.append(line)
+        result_lines.append(_convert_inline_rst(line))
 
     # Finalize last section
     _finalize_section()
@@ -464,87 +543,10 @@ def rst_to_markdown(text, *, doc=None):
     while result_lines and not result_lines[-1].strip():
         result_lines.pop()
 
-    # Build return info from signature if not in doc comment
-    # Skip for macros (#define) — they don't have a meaningful return type
-    if (
-        not returns
-        and doc
-        and doc.return_type
-        and doc.kind not in (SymbolKind.MACRO, SymbolKind.MACRO_FUNCTION)
-    ):
-        rt = doc.return_type.strip()
-        rt = doc.return_type.strip()
-        if rt and rt != "void":
-            if "*" in rt:
-                # "char *" -> "Pointer to char"
-                base = rt.replace("*", "").strip()
-                stars = rt.count("*")
-                ptr = "Pointer to pointer to" if stars > 1 else "Pointer to"
-                returns = f"{ptr} `{base}`" if base else f"{ptr} void"
-            else:
-                returns = f"`{rt}`"
-
-    # Build parameter table with Type column
-    if params:
-        has_types = any(pname in param_types for pname in params)
-        result_lines += ["", "**Parameters:**", ""]
-        if has_types:
-            result_lines.append("| Name | Type | Description |")
-            result_lines.append("|------|------|-------------|")
-        else:
-            result_lines.append("| Name | Description |")
-            result_lines.append("|------|-------------|")
-        for pname, pdesc in params.items():
-            ptype = param_types.get(pname, "")
-            if ptype:
-                type_display = f"`{ptype}`"
-                result_lines.append(f"| `{pname}` | {type_display} | {pdesc} |")
-            else:
-                if has_types:
-                    result_lines.append(f"| `{pname}` | | {pdesc} |")
-                else:
-                    result_lines.append(f"| `{pname}` | {pdesc} |")
-
-    if returns:
-        result_lines += ["", f"**Returns:** {returns}"]
-
-    # Insert example blocks at their associated paragraph positions
-    # Process in reverse order so insertions don't shift later indices
-    for label, ex_lines, para_idx in reversed(example_blocks):
-        # Strip leading/trailing blank lines
-        while ex_lines and not ex_lines[0].strip():
-            ex_lines.pop(0)
-        while ex_lines and not ex_lines[-1].strip():
-            ex_lines.pop()
-        if not ex_lines:
-            continue
-        has_fence = any(ln.strip().startswith("```") for ln in ex_lines)
-        marker_lines = [f"<!-- EXAMPLE_START:{label} -->"]
-        if has_fence:
-            marker_lines.extend(ex_lines)
-        else:
-            joined = "\n".join(ex_lines)
-            lang = _detect_code_lang(ex_lines)
-            marker_lines.append(f"```{lang}")
-            marker_lines.extend(textwrap.dedent(joined).split("\n"))
-            marker_lines.append("```")
-        marker_lines.append("<!-- EXAMPLE_END -->")
-
-        # Insert at the paragraph start so the card floats beside the paragraph
-        insert_at = min(para_idx, len(result_lines))
-        for j, ml in enumerate(marker_lines):
-            result_lines.insert(insert_at + j, ml)
-
-    # Emit HowTo and Notes as markers for the renderer
-    _howto_text = "\n".join(howto_lines).strip()
-    _notes_text = "\n".join(notes_lines).strip()
-    if _howto_text or _notes_text:
-        result_lines += ["", "<!-- APPENDIX_START -->"]
-        if _howto_text:
-            result_lines += ["<!-- HOWTO_START -->", _howto_text, "<!-- HOWTO_END -->"]
-        if _notes_text:
-            result_lines += ["<!-- NOTES_START -->", _notes_text, "<!-- NOTES_END -->"]
-        result_lines.append("<!-- APPENDIX_END -->")
+    returns = _infer_return_description(returns, doc)
+    _append_parameter_table(result_lines, params, param_types, returns)
+    _insert_example_blocks(result_lines, example_blocks)
+    _append_prose_sections(result_lines, howto_lines, notes_lines)
 
     return "\n".join(result_lines)
 
@@ -570,24 +572,25 @@ if CLANG_AVAILABLE:
 
 
 def _get_signature(cursor):
+    """Build a display signature from a libclang cursor."""
     kind = _KIND_MAP.get(cursor.kind, SymbolKind.GENERIC)
     name = cursor.spelling or cursor.displayname
     if kind == SymbolKind.FUNCTION:
-        rtype = cursor.result_type.spelling if cursor.result_type else "void"
+        return_type = cursor.result_type.spelling if cursor.result_type else "void"
         params = []
-        for ch in cursor.get_children():
-            if ch.kind == CursorKind.PARM_DECL:
-                params.append(f"{ch.type.spelling} {ch.spelling}".strip())
-        return f"{rtype} {name}({', '.join(params)})"
+        for child in cursor.get_children():
+            if child.kind == CursorKind.PARM_DECL:
+                params.append(f"{child.type.spelling} {child.spelling}".strip())
+        return f"{return_type} {name}({', '.join(params)})"
     elif kind == SymbolKind.VARIABLE:
         return f"{cursor.type.spelling} {name}"
     elif kind == SymbolKind.TYPEDEF:
         return f"typedef {cursor.underlying_typedef_type.spelling} {name}"
     elif kind in (SymbolKind.STRUCT, SymbolKind.UNION, SymbolKind.CLASS):
-        kw = {SymbolKind.STRUCT: "struct", SymbolKind.UNION: "union", SymbolKind.CLASS: "class"}[
+        keyword = {SymbolKind.STRUCT: "struct", SymbolKind.UNION: "union", SymbolKind.CLASS: "class"}[
             kind
         ]
-        return f"{kw} {name}"
+        return f"{keyword} {name}"
     elif kind == SymbolKind.ENUM:
         return f"enum {name}"
     elif kind == SymbolKind.FIELD:
@@ -596,16 +599,18 @@ def _get_signature(cursor):
 
 
 def _get_params(cursor):
+    """Collect parameter types and names from a libclang cursor."""
     if not CLANG_AVAILABLE:
         return []
     return [
-        (ch.type.spelling, ch.spelling or "")
-        for ch in cursor.get_children()
-        if ch.kind == CursorKind.PARM_DECL
+        (child.type.spelling, child.spelling or "")
+        for child in cursor.get_children()
+        if child.kind == CursorKind.PARM_DECL
     ]
 
 
 def _parse_cursor(cursor, filename):
+    """Convert a documented libclang cursor into a DocComment tree."""
     raw = cursor.raw_comment
     if not raw:
         return None
@@ -634,35 +639,36 @@ def _parse_cursor(cursor, filename):
     )
 
     if kind in (SymbolKind.STRUCT, SymbolKind.UNION, SymbolKind.CLASS, SymbolKind.ENUM):
-        for ch in cursor.get_children():
-            child_doc = _parse_cursor(ch, filename)
+        for child in cursor.get_children():
+            child_doc = _parse_cursor(child, filename)
             if child_doc:
                 doc.members.append(child_doc)
     return doc
 
 
 def parse_file(filepath, clang_args=None):
+    """Extract documented symbols using the libclang translation unit."""
     if not CLANG_AVAILABLE:
         raise RuntimeError("clang bindings not available, pip install clang")
 
-    idx = Index.create()
+    clang_index = Index.create()
     args = list(clang_args or []) + ["-detailed-preprocessing-record"]
 
     try:
-        tu = idx.parse(
+        translation_unit = clang_index.parse(
             filepath, args=args, options=TranslationUnit.PARSE_DETAILED_PROCESSING_RECORD
         )
     except TranslationUnitLoadError as exc:
         raise RuntimeError(f"Failed to parse {filepath}: {exc}") from exc
 
     docs = []
-    fname = os.path.basename(filepath)
-    abspath = os.path.abspath(filepath)
-    for cursor in tu.cursor.get_children():
+    filename = os.path.basename(filepath)
+    absolute_path = os.path.abspath(filepath)
+    for cursor in translation_unit.cursor.get_children():
         if cursor.location and cursor.location.file:
-            if os.path.abspath(cursor.location.file.name) != abspath:
+            if os.path.abspath(cursor.location.file.name) != absolute_path:
                 continue
-        doc = _parse_cursor(cursor, fname)
+        doc = _parse_cursor(cursor, filename)
         if doc:
             docs.append(doc)
     return docs
@@ -671,92 +677,101 @@ def parse_file(filepath, clang_args=None):
 # -- regex fallback --
 
 
+def _parse_function_declaration(declaration, name):
+    """Extract function name, return type, and parameters using simple C syntax."""
+    return_type = ""
+    parameters = []
+    # Extract return type and name from pre-paren part
+    before_parenthesis = declaration.split("(")[0].strip()
+    tokens = before_parenthesis.split()
+    if tokens:
+        name_token = tokens[-1]
+        return_type_parts = tokens[:-1]
+        # Handle pointer returns: char *func -> name=func, return=char *
+        if name_token.startswith("*"):
+            name = name_token.lstrip("*")
+            stars = "*" * (len(name_token) - len(name))
+            return_type = " ".join(return_type_parts) + " " + stars if return_type_parts else stars
+        else:
+            name = name_token
+            return_type = " ".join(return_type_parts) if return_type_parts else ""
+        return_type = return_type.strip()
+    # Extract params from parenthesized portion
+    paren_match = re.search(r"\(([^)]*)\)", declaration)
+    if paren_match:
+        parameter_text = paren_match.group(1).strip()
+        if parameter_text and parameter_text != "void":
+            for parameter in parameter_text.split(","):
+                parameter = parameter.strip()
+                if not parameter:
+                    continue
+                parameter_tokens = parameter.split()
+                if len(parameter_tokens) >= 2:
+                    parameter_name = parameter_tokens[-1].lstrip("*")
+                    parameter_type = " ".join(parameter_tokens[:-1])
+                    if parameter_tokens[-1].startswith("*"):
+                        parameter_type += " " + "*" * (len(parameter_tokens[-1]) - len(parameter_name))
+                        parameter_type = parameter_type.strip()
+                    parameters.append((parameter_type, parameter_name))
+                elif parameter_tokens:
+                    parameters.append(("", parameter_tokens[0]))
+    return name, return_type, parameters
+
+
 def parse_file_regex(filepath):
-    with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-        source = f.read()
+    """Extract documented declarations using the lightweight regex fallback."""
+    with open(filepath, "r", encoding="utf-8", errors="replace") as source_file:
+        source = source_file.read()
 
     docs = []
-    fname = os.path.basename(filepath)
+    filename = os.path.basename(filepath)
     # Match /** comment */ followed by a C declaration
-    pat = re.compile(r"/\*\*(.+?)\*/\s*\n\s*(.+?)(?:\n|;|\{)", re.DOTALL)
+    pattern = re.compile(r"/\*\*(.+?)\*/\s*\n\s*(.+?)(?:\n|;|\{)", re.DOTALL)
 
-    for m in pat.finditer(source):
-        comment = clean_comment("/**" + m.group(1) + "*/")
-        decl = m.group(2).strip()
+    for declaration_match in pattern.finditer(source):
+        comment = clean_comment("/**" + declaration_match.group(1) + "*/")
+        declaration = declaration_match.group(2).strip()
 
         # Skip if "declaration" is actually another comment or empty
-        if not decl or decl.startswith("/*") or decl.startswith("//"):
+        if not declaration or declaration.startswith("/*") or declaration.startswith("//"):
             continue
 
         kind = SymbolKind.GENERIC
-        name = decl.split("(")[0].split()[-1] if decl else "unknown"
+        name = declaration.split("(")[0].split()[-1] if declaration else "unknown"
         return_type = ""
-        params_list = []
+        parameters = []
 
-        if "(" in decl:
+        if "(" in declaration:
             kind = SymbolKind.FUNCTION
-            # Extract return type and name from pre-paren part
-            pre_paren = decl.split("(")[0].strip()
-            tokens = pre_paren.split()
-            if tokens:
-                raw_name = tokens[-1]
-                rtype_parts = tokens[:-1]
-                # Handle pointer returns: char *func -> name=func, return=char *
-                if raw_name.startswith("*"):
-                    name = raw_name.lstrip("*")
-                    stars = "*" * (len(raw_name) - len(name))
-                    return_type = " ".join(rtype_parts) + " " + stars if rtype_parts else stars
-                else:
-                    name = raw_name
-                    return_type = " ".join(rtype_parts) if rtype_parts else ""
-                return_type = return_type.strip()
-            # Extract params from parenthesized portion
-            paren_match = re.search(r"\(([^)]*)\)", decl)
-            if paren_match:
-                param_str = paren_match.group(1).strip()
-                if param_str and param_str != "void":
-                    for p in param_str.split(","):
-                        p = p.strip()
-                        if not p:
-                            continue
-                        ptokens = p.split()
-                        if len(ptokens) >= 2:
-                            pname = ptokens[-1].lstrip("*")
-                            ptype = " ".join(ptokens[:-1])
-                            if ptokens[-1].startswith("*"):
-                                ptype += " " + "*" * (len(ptokens[-1]) - len(pname))
-                                ptype = ptype.strip()
-                            params_list.append((ptype, pname))
-                        elif ptokens:
-                            params_list.append(("", ptokens[0]))
-        elif decl.startswith("struct "):
+            name, return_type, parameters = _parse_function_declaration(declaration, name)
+        elif declaration.startswith("struct "):
             kind = SymbolKind.STRUCT
-        elif decl.startswith("union "):
+        elif declaration.startswith("union "):
             kind = SymbolKind.UNION
-        elif decl.startswith("enum "):
+        elif declaration.startswith("enum "):
             kind = SymbolKind.ENUM
-        elif decl.startswith("typedef "):
+        elif declaration.startswith("typedef "):
             kind = SymbolKind.TYPEDEF
-        elif decl.startswith("#define"):
+        elif declaration.startswith("#define"):
             kind = SymbolKind.MACRO
-            parts = decl.split()
+            parts = declaration.split()
             name = parts[1].split("(")[0] if len(parts) > 1 else "unknown"
 
         # Strip leading * from name (pointer returns)
         name = name.lstrip("*")
 
         # Clean signature for display
-        sig = decl.rstrip("{").rstrip().rstrip(";").strip()
+        signature = declaration.rstrip("{").rstrip().rstrip(";").strip()
 
         docs.append(
             DocComment(
                 name=name,
                 kind=kind,
                 comment=comment,
-                signature=sig,
-                filename=fname,
+                signature=signature,
+                filename=filename,
                 return_type=return_type,
-                params=params_list,
+                params=parameters,
             )
         )
     return docs
@@ -767,6 +782,7 @@ def parse_file_regex(filepath):
 
 @dataclass
 class SubtestMeta:
+    """Metadata and extracted steps for an IGT subtest."""
     name: str
     fields: dict = field(default_factory=dict)
     line: int = 0
@@ -775,6 +791,7 @@ class SubtestMeta:
 
 @dataclass
 class IGTTestMeta:
+    """Metadata for an IGT test file and its subtests."""
     name: str
     filename: str
     fields: dict = field(default_factory=dict)
@@ -797,17 +814,18 @@ def _parse_structured_comment(text):
     lines = text.split("\n")
     cleaned = []
     for line in lines:
-        s = line.lstrip()
-        if s.startswith("* "):
-            cleaned.append(s[2:])
-        elif s.startswith("*"):
-            cleaned.append(s[1:])
+        stripped_line = line.lstrip()
+        if stripped_line.startswith("* "):
+            cleaned.append(stripped_line[2:])
+        elif stripped_line.startswith("*"):
+            cleaned.append(stripped_line[1:])
         else:
-            cleaned.append(s)
+            cleaned.append(stripped_line)
     return "\n".join(cleaned).strip()
 
 
 def _parse_test_comment(comment_text):
+    """Read a main TEST block and its documented subtests."""
     text = _parse_structured_comment(comment_text)
     if "TEST:" not in text:
         return None
@@ -843,26 +861,26 @@ def _parse_test_comment(comment_text):
             continue
 
         if ":" in stripped:
-            key, _, val = stripped.partition(":")
-            key_raw = key.strip()
-            key_clean = key_raw.lower().replace(" ", "_")
-            val = val.strip()
+            key, _, field_value = stripped.partition(":")
+            raw_key = key.strip()
+            normalized_key = raw_key.lower().replace(" ", "_")
+            field_value = field_value.strip()
             # Only treat as a field if key looks like a field name:
             # - up to 3 words (e.g. "Mega feature", "Sub category")
             # - no punctuation other than hyphens/underscores
-            word_count = len(key_raw.split())
-            looks_like_field = key_clean and word_count <= 3 and re.match(r"^[\w\s-]+$", key_raw)
+            word_count = len(raw_key.split())
+            looks_like_field = normalized_key and word_count <= 3 and re.match(r"^[\w\s-]+$", raw_key)
             if looks_like_field:
                 _flush_multiline(current_target, current_key)
                 target = current_subtest.fields if current_subtest else test.fields
                 current_target = target
-                if val:
-                    target[key_clean] = val
+                if field_value:
+                    target[normalized_key] = field_value
                     current_key = None
                 else:
                     # Value on next line(s)
-                    target[key_clean] = ""
-                    current_key = key_clean
+                    target[normalized_key] = ""
+                    current_key = normalized_key
                 continue
 
         # Continuation line for multi-line value
@@ -893,15 +911,15 @@ def _flush_multiline(target, key):
 def _extract_brace_body(source, open_pos):
     """Extract the content between { and matching } starting at open_pos."""
     depth = 0
-    i = open_pos
-    while i < len(source):
-        if source[i] == "{":
+    position = open_pos
+    while position < len(source):
+        if source[position] == "{":
             depth += 1
-        elif source[i] == "}":
+        elif source[position] == "}":
             depth -= 1
             if depth == 0:
-                return source[open_pos + 1 : i]
-        i += 1
+                return source[open_pos + 1 : position]
+        position += 1
     return ""
 
 
@@ -936,13 +954,14 @@ def _parse_subtest_steps(body):
       - a string  (normal numbered step)
       - a tuple   ("if", condition_text, [child_step_strings])
     """
-    raw = _collect_raw_steps(body.split("\n"), 0, len(body.split("\n")))
+    lines = body.split("\n")
+    raw_steps = _collect_raw_steps(lines, 0, len(lines))
 
     # Post-process: deduplicate comment + code step pairs
-    deduped = []
-    i = 0
-    while i < len(raw):
-        item = raw[i]
+    deduplicated_steps = []
+    step_index = 0
+    while step_index < len(raw_steps):
+        item = raw_steps[step_index]
         if isinstance(item, str):
             is_comment = (
                 not item.startswith("Assert ")
@@ -951,16 +970,16 @@ def _parse_subtest_steps(body):
                 and not item.startswith("Set ")
                 and not item.startswith("Skip ")
             )
-            if is_comment and i + 1 < len(raw) and isinstance(raw[i + 1], str):
-                nxt = raw[i + 1]
-                if nxt.startswith("Assert ") or nxt.startswith("Call ") or nxt.startswith("Set "):
-                    deduped.append(item)
-                    i += 2
+            if is_comment and step_index + 1 < len(raw_steps) and isinstance(raw_steps[step_index + 1], str):
+                next_step = raw_steps[step_index + 1]
+                if next_step.startswith("Assert ") or next_step.startswith("Call ") or next_step.startswith("Set "):
+                    deduplicated_steps.append(item)
+                    step_index += 2
                     continue
-        deduped.append(item)
-        i += 1
+        deduplicated_steps.append(item)
+        step_index += 1
 
-    return deduped
+    return deduplicated_steps
 
 
 # Regex to match if/else if lines and capture the condition
@@ -971,148 +990,148 @@ _ELSE_RE = re.compile(r"^}\s*else\s*\{?\s*$")
 def _collect_raw_steps(lines, start, end):
     """Recursively collect steps, handling if-blocks."""
     steps = []
-    i = start
-    while i < end:
-        line = lines[i].strip()
-        i += 1
+    line_index = start
+    while line_index < end:
+        line = lines[line_index].strip()
+        line_index += 1
 
         if not line or line == "{" or line == "}":
             continue
 
         # Detect if (...) { block
-        m_if = _IF_RE.match(line)
-        if m_if:
-            condition = m_if.group(1).strip()
+        if_match = _IF_RE.match(line)
+        if if_match:
+            condition = if_match.group(1).strip()
             # Find the matching closing brace
-            block_end = _find_block_end(lines, i, end)
+            block_end = _find_block_end(lines, line_index, end)
             # Recursively collect steps inside the if-body
-            child_steps = _collect_raw_steps(lines, i, block_end)
+            child_steps = _collect_raw_steps(lines, line_index, block_end)
             if child_steps:
                 steps.append(("if", condition, child_steps))
-            i = block_end + 1  # skip past the closing }
+            line_index = block_end + 1  # skip past the closing }
 
             # Check for } else { or } else if on the closing brace line
             closing_line = lines[block_end].strip() if block_end < end else ""
             while True:
-                m_eic = _ELSE_IF_COMBINED_RE.match(closing_line)
+                else_if_match = _ELSE_IF_COMBINED_RE.match(closing_line)
                 m_ec = _ELSE_COMBINED_RE.match(closing_line)
-                if m_eic:
-                    cond2 = m_eic.group(1).strip()
-                    block_end2 = _find_block_end(lines, i, end)
-                    child2 = _collect_raw_steps(lines, i, block_end2)
-                    if child2:
-                        steps.append(("if", cond2, child2))
-                    closing_line = lines[block_end2].strip() if block_end2 < end else ""
-                    i = block_end2 + 1
+                if else_if_match:
+                    next_condition = else_if_match.group(1).strip()
+                    branch_end = _find_block_end(lines, line_index, end)
+                    branch_steps = _collect_raw_steps(lines, line_index, branch_end)
+                    if branch_steps:
+                        steps.append(("if", next_condition, branch_steps))
+                    closing_line = lines[branch_end].strip() if branch_end < end else ""
+                    line_index = branch_end + 1
                 elif m_ec:
-                    block_end2 = _find_block_end(lines, i, end)
-                    child2 = _collect_raw_steps(lines, i, block_end2)
-                    if child2:
-                        steps.append(("if", "otherwise", child2))
-                    i = block_end2 + 1
+                    branch_end = _find_block_end(lines, line_index, end)
+                    branch_steps = _collect_raw_steps(lines, line_index, branch_end)
+                    if branch_steps:
+                        steps.append(("if", "otherwise", branch_steps))
+                    line_index = branch_end + 1
                     break
                 else:
                     # Also check the next non-empty line for standalone else
-                    next_i = i
-                    while next_i < end and not lines[next_i].strip():
-                        next_i += 1
-                    if next_i < end:
-                        nl = lines[next_i].strip()
-                        m_eic2 = _IF_RE.match(nl)
-                        m_ec2 = _ELSE_RE.match(nl)
-                        if m_eic2 and "else" in nl:
-                            i = next_i
+                    next_index = line_index
+                    while next_index < end and not lines[next_index].strip():
+                        next_index += 1
+                    if next_index < end:
+                        next_line = lines[next_index].strip()
+                        next_else_if_match = _IF_RE.match(next_line)
+                        next_else_match = _ELSE_RE.match(next_line)
+                        if next_else_if_match and "else" in next_line:
+                            line_index = next_index
                             # Let the loop re-check
-                            closing_line = nl
+                            closing_line = next_line
                             # Rewrite as combined form to reuse logic
                             if _ELSE_IF_COMBINED_RE.match(closing_line):
                                 continue
-                        elif m_ec2:
-                            i = next_i + 1
-                            block_end2 = _find_block_end(lines, i, end)
-                            child2 = _collect_raw_steps(lines, i, block_end2)
-                            if child2:
-                                steps.append(("if", "otherwise", child2))
-                            i = block_end2 + 1
+                        elif next_else_match:
+                            line_index = next_index + 1
+                            branch_end = _find_block_end(lines, line_index, end)
+                            branch_steps = _collect_raw_steps(lines, line_index, branch_end)
+                            if branch_steps:
+                                steps.append(("if", "otherwise", branch_steps))
+                            line_index = branch_end + 1
                     break
             continue
 
         # Detect else-if or else at top level (without leading })
         m_else = _ELSE_RE.match(line)
         if m_else:
-            block_end = _find_block_end(lines, i, end)
-            child_steps = _collect_raw_steps(lines, i, block_end)
+            block_end = _find_block_end(lines, line_index, end)
+            child_steps = _collect_raw_steps(lines, line_index, block_end)
             if child_steps:
                 steps.append(("if", "otherwise", child_steps))
-            i = block_end + 1
+            line_index = block_end + 1
             continue
 
         # --- Regular step extraction (same as before) ---
 
         # Block comments: /* ... */
-        mc = _STEP_COMMENT_RE.search(line)
-        if mc and not line.startswith("/*<") and "language=" not in line:
-            comment_text = mc.group(1).strip()
+        block_comment_match = _STEP_COMMENT_RE.search(line)
+        if block_comment_match and not line.startswith("/*<") and "language=" not in line:
+            comment_text = block_comment_match.group(1).strip()
             comment_text = re.sub(r"\s*\n\s*\*?\s*", " ", comment_text)
             if comment_text and len(comment_text) > 2:
                 steps.append(comment_text.rstrip(".") + ".")
             continue
 
         # Line comments: // ...
-        mlc = _STEP_LINE_COMMENT_RE.match(line)
-        if mlc:
-            comment_text = mlc.group(1).strip()
+        line_comment_match = _STEP_LINE_COMMENT_RE.match(line)
+        if line_comment_match:
+            comment_text = line_comment_match.group(1).strip()
             if comment_text and len(comment_text) > 2:
                 steps.append(comment_text.rstrip(".") + ".")
             continue
 
         # igt_skip
-        msk = _STEP_SKIP_RE.search(line)
-        if msk:
+        skip_match = _STEP_SKIP_RE.search(line)
+        if skip_match:
             steps.append("Skip if preconditions not met.")
             continue
 
         # igt_require
-        mreq = _STEP_REQUIRE_RE.search(line)
-        if mreq:
-            cond = mreq.group(1).rstrip(");").strip()
+        require_match = _STEP_REQUIRE_RE.search(line)
+        if require_match:
+            cond = require_match.group(1).rstrip(");").strip()
             steps.append(f"Require `{cond}`.")
             continue
 
         # igt_assert variants
-        ma = _STEP_ASSERT_RE.search(line)
-        if ma:
-            cond = ma.group(1).rstrip(");").strip()
+        assert_match = _STEP_ASSERT_RE.search(line)
+        if assert_match:
+            cond = assert_match.group(1).rstrip(");").strip()
             if len(cond) > 80:
                 cond = cond[:77] + "..."
             steps.append(f"Assert `{cond}`.")
             continue
 
         # igt_* / gem_* / kms_* / drm* calls
-        migt = _STEP_IGT_CALL_RE.search(line)
-        if migt:
-            func = migt.group(1)
-            steps.append(f"Call `{func}()`.")
+        igt_call_match = _STEP_IGT_CALL_RE.search(line)
+        if igt_call_match:
+            function_name = igt_call_match.group(1)
+            steps.append(f"Call `{function_name}()`.")
             continue
 
         # Variable assignment with function call
-        masn = _STEP_ASSIGN_RE.match(line)
-        if masn:
-            var = masn.group(1)
-            rhs = masn.group(2).strip().rstrip(";")
-            mf = _STEP_FUNC_CALL_RE.match(rhs)
-            if mf:
-                func = mf.group(1)
-                if func not in _STEP_IGNORE:
-                    steps.append(f"Set `{var}` from `{func}()`.")
+        assignment_match = _STEP_ASSIGN_RE.match(line)
+        if assignment_match:
+            variable_name = assignment_match.group(1)
+            right_hand_side = assignment_match.group(2).strip().rstrip(";")
+            assigned_call_match = _STEP_FUNC_CALL_RE.match(right_hand_side)
+            if assigned_call_match:
+                function_name = assigned_call_match.group(1)
+                if function_name not in _STEP_IGNORE:
+                    steps.append(f"Set `{variable_name}` from `{function_name}()`.")
                     continue
 
         # Generic function call
-        mfc = _STEP_FUNC_CALL_RE.match(line)
-        if mfc:
-            func = mfc.group(1)
-            if func not in _STEP_IGNORE and not func.startswith("__"):
-                steps.append(f"Call `{func}()`.")
+        function_call_match = _STEP_FUNC_CALL_RE.match(line)
+        if function_call_match:
+            function_name = function_call_match.group(1)
+            if function_name not in _STEP_IGNORE and not function_name.startswith("__"):
+                steps.append(f"Call `{function_name}()`.")
                 continue
 
     return steps
@@ -1125,16 +1144,16 @@ def _find_block_end(lines, start, end):
     end of the current block (the else/else-if opens a new block).
     """
     depth = 1
-    i = start
-    while i < end:
-        line = lines[i].strip()
+    line_index = start
+    while line_index < end:
+        line = lines[line_index].strip()
         # Check for } else { or } else if — these close the current block
         if depth == 1 and (_ELSE_COMBINED_RE.match(line) or _ELSE_IF_COMBINED_RE.match(line)):
-            return i
+            return line_index
         depth += line.count("{") - line.count("}")
         if depth <= 0:
-            return i
-        i += 1
+            return line_index
+        line_index += 1
     return end - 1
 
 
@@ -1148,42 +1167,24 @@ def _extract_subtest_bodies(source):
     bodies = {}
     # Match igt_subtest("name"), igt_subtest_f("name"...),
     # and igt_subtest_with_dynamic("name")
-    pat = re.compile(
+    pattern = re.compile(
         r'igt_subtest(?:_f|_with_dynamic(?:_f)?)?\s*\(\s*"([^"]+)"[^)]*\)\s*\{',
     )
-    for m in pat.finditer(source):
-        name = m.group(1)
-        brace_pos = m.end() - 1  # position of the opening {
-        body = _extract_brace_body(source, brace_pos)
+    for subtest_match in pattern.finditer(source):
+        name = subtest_match.group(1)
+        brace_position = subtest_match.end() - 1  # position of the opening {
+        body = _extract_brace_body(source, brace_position)
         bodies[name] = body
     return bodies
 
 
-def parse_igt_test_file(filepath, extract_steps=True):
-    with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-        source = f.read()
-
-    fname = os.path.basename(filepath)
-    test = None
-
-    for m in _IGT_TEST_BLOCK_RE.finditer(source):
-        parsed = _parse_test_comment(m.group(1))
-        if parsed:
-            test = parsed
-            test.filename = fname
-            break
-
-    if test is None:
-        stem = os.path.splitext(fname)[0]
-        test = IGTTestMeta(name=stem, filename=fname)
-
-    comment_subtests = {s.name for s in test.subtests}
-
+def _parse_standalone_subtests(source):
+    """Read metadata blocks that are separate from the main TEST comment."""
     # Scan all /** ... */ comment blocks for standalone SUBTEST: entries
     # These may contain descriptions and fields not in the main TEST block
-    _standalone_subtests = {}  # name -> fields dict
-    for m in _IGT_TEST_BLOCK_RE.finditer(source):
-        block_text = _parse_structured_comment(m.group(1))
+    standalone_subtests = {}  # name -> fields dict
+    for comment_match in _IGT_TEST_BLOCK_RE.finditer(source):
+        block_text = _parse_structured_comment(comment_match.group(1))
         if re.search(r"(?<!\bSUB)TEST:", block_text):
             continue  # Skip the main TEST block, already parsed
         if "SUBTEST:" not in block_text:
@@ -1192,12 +1193,12 @@ def parse_igt_test_file(filepath, extract_steps=True):
         current_name = None
         current_key = None
         current_fields = None
-        for bline in block_text.split("\n"):
-            stripped = bline.strip()
+        for block_line in block_text.split("\n"):
+            stripped = block_line.strip()
             if stripped.startswith("SUBTEST:"):
                 if current_name and current_fields:
                     _flush_multiline(current_fields, current_key)
-                    _standalone_subtests[current_name] = current_fields
+                    standalone_subtests[current_name] = current_fields
                 current_name = stripped[len("SUBTEST:") :].strip()
                 if "%s" in current_name or "%d" in current_name or "%u" in current_name:
                     current_name = None
@@ -1210,19 +1211,19 @@ def parse_igt_test_file(filepath, extract_steps=True):
             if current_fields is None:
                 continue
             if ":" in stripped:
-                key, _, val = stripped.partition(":")
-                key_raw = key.strip()
-                key_clean = key_raw.lower().replace(" ", "_")
-                word_count = len(key_raw.split())
-                if key_clean and word_count <= 3 and re.match(r"^[\w\s-]+$", key_raw):
+                key, _, field_value = stripped.partition(":")
+                raw_key = key.strip()
+                normalized_key = raw_key.lower().replace(" ", "_")
+                word_count = len(raw_key.split())
+                if normalized_key and word_count <= 3 and re.match(r"^[\w\s-]+$", raw_key):
                     _flush_multiline(current_fields, current_key)
-                    val = val.strip()
-                    if val:
-                        current_fields[key_clean] = val
+                    field_value = field_value.strip()
+                    if field_value:
+                        current_fields[normalized_key] = field_value
                         current_key = None
                     else:
-                        current_fields[key_clean] = ""
-                        current_key = key_clean
+                        current_fields[normalized_key] = ""
+                        current_key = normalized_key
                     continue
             # Continuation line
             if stripped and current_key and current_fields is not None:
@@ -1234,101 +1235,135 @@ def parse_igt_test_file(filepath, extract_steps=True):
                 current_key = None
         if current_name and current_fields:
             _flush_multiline(current_fields, current_key)
-            _standalone_subtests[current_name] = current_fields
+            standalone_subtests[current_name] = current_fields
 
+    return standalone_subtests
+
+
+def _scan_subtest_calls(source, test, comment_subtests):
+    """Discover static and dynamic subtests and their igt_describe text."""
     lines = source.split("\n")
-    pending_desc = None
-    pending_describe_buf = None  # For multi-line igt_describe
-    for i, line in enumerate(lines):
+    pending_description = None
+    pending_describe_buffer = None  # For multi-line igt_describe
+    for line_index, line in enumerate(lines):
         # Handle multi-line igt_describe accumulation
-        if pending_describe_buf is not None:
-            pending_describe_buf += " " + line.strip()
+        if pending_describe_buffer is not None:
+            pending_describe_buffer += " " + line.strip()
             # Check if the line completes the igt_describe call
-            if ")" in line and '"' in pending_describe_buf:
+            if ")" in line and '"' in pending_describe_buffer:
                 # Extract all quoted strings and join them
-                parts = re.findall(r'"([^"]*)"', pending_describe_buf)
+                parts = re.findall(r'"([^"]*)"', pending_describe_buffer)
                 if parts:
-                    pending_desc = "".join(parts)
-                pending_describe_buf = None
+                    pending_description = "".join(parts)
+                pending_describe_buffer = None
             continue
 
-        dm = _IGT_DESCRIBE_RE.search(line)
-        if dm:
-            pending_desc = dm.group(1)
+        describe_match = _IGT_DESCRIBE_RE.search(line)
+        if describe_match:
+            pending_description = describe_match.group(1)
             continue
 
         # Detect start of multi-line igt_describe (opening paren + quote but no closing)
-        dm_start = re.search(r'igt_describe\s*\(\s*"([^"]*)"?\s*$', line)
-        if dm_start:
-            pending_describe_buf = line.strip()
+        describe_start_match = re.search(r'igt_describe\s*\(\s*"([^"]*)"?\s*$', line)
+        if describe_start_match:
+            pending_describe_buffer = line.strip()
             continue
 
-        sm = _IGT_SUBTEST_CALL_RE.search(line)
-        if sm:
-            name = sm.group(1) or sm.group(2)
+        subtest_match = _IGT_SUBTEST_CALL_RE.search(line)
+        if subtest_match:
+            name = subtest_match.group(1) or subtest_match.group(2)
             # Skip format-string subtests like "%s" or names containing %s
             if "%s" in name or "%d" in name or "%u" in name:
-                pending_desc = None
+                pending_description = None
                 continue
             if name not in comment_subtests:
-                sub = SubtestMeta(name=name, line=i + 1)
-                if pending_desc:
-                    sub.fields["description"] = pending_desc
+                sub = SubtestMeta(name=name, line=line_index + 1)
+                if pending_description:
+                    sub.fields["description"] = pending_description
                 test.subtests.append(sub)
                 comment_subtests.add(name)
-            elif pending_desc:
-                for s in test.subtests:
-                    if s.name == name and "description" not in s.fields:
-                        s.fields["description"] = pending_desc
-                        s.line = i + 1
+            elif pending_description:
+                for existing_subtest in test.subtests:
+                    if existing_subtest.name == name and "description" not in existing_subtest.fields:
+                        existing_subtest.fields["description"] = pending_description
+                        existing_subtest.line = line_index + 1
                         break
-            pending_desc = None
+            pending_description = None
             continue
 
-        dyn = _IGT_DYNAMIC_RE.search(line)
-        if dyn:
-            name = dyn.group(1) or dyn.group(2)
+        dynamic_match = _IGT_DYNAMIC_RE.search(line)
+        if dynamic_match:
+            name = dynamic_match.group(1) or dynamic_match.group(2)
             # Skip format-string dynamic subtests
             if "%s" in name or "%d" in name or "%u" in name:
-                pending_desc = None
+                pending_description = None
                 continue
             if name not in comment_subtests:
-                sub = SubtestMeta(name=name, line=i + 1)
+                sub = SubtestMeta(name=name, line=line_index + 1)
                 sub.fields["dynamic"] = "true"
-                if pending_desc:
-                    sub.fields["description"] = pending_desc
+                if pending_description:
+                    sub.fields["description"] = pending_description
                 test.subtests.append(sub)
                 comment_subtests.add(name)
-            pending_desc = None
+            pending_description = None
             continue
 
-        # Only clear pending_desc on lines that are clearly NOT part of
+        # Only clear pending_description on lines that are clearly NOT part of
         # the igt_describe -> igt_subtest sequence.
         # Keep it across: blank lines, comments, braces, igt_ calls
         if stripped_line := line.strip():
             if not stripped_line.startswith(
                 ("//", "/*", "*", "{", "}")
             ) and not stripped_line.startswith("igt_"):
-                pending_desc = None
+                pending_description = None
 
+
+def _merge_standalone_subtests(test, comment_subtests, standalone_subtests):
+    """Fill missing metadata and add subtests documented only in comments."""
     # Merge fields from standalone SUBTEST comment blocks
     # These fill in missing fields (especially description) for subtests
     # that were discovered from code or the main TEST block
-    if _standalone_subtests:
+    if standalone_subtests:
         for sub in test.subtests:
-            standalone = _standalone_subtests.get(sub.name)
+            standalone = standalone_subtests.get(sub.name)
             if not standalone:
                 continue
-            for key, val in standalone.items():
+            for key, field_value in standalone.items():
                 if key not in sub.fields or not sub.fields[key]:
-                    sub.fields[key] = val
+                    sub.fields[key] = field_value
         # Also create subtests that only exist in standalone comments
-        for name, fields in _standalone_subtests.items():
+        for name, fields in standalone_subtests.items():
             if name not in comment_subtests:
                 sub = SubtestMeta(name=name)
                 sub.fields.update(fields)
                 test.subtests.append(sub)
                 comment_subtests.add(name)
+
+
+def parse_igt_test_file(filepath, extract_steps=True):
+    """Combine IGT comment metadata, subtest calls, and optional steps."""
+    with open(filepath, "r", encoding="utf-8", errors="replace") as source_file:
+        source = source_file.read()
+
+    filename = os.path.basename(filepath)
+    test = None
+
+    for comment_match in _IGT_TEST_BLOCK_RE.finditer(source):
+        parsed = _parse_test_comment(comment_match.group(1))
+        if parsed:
+            test = parsed
+            test.filename = filename
+            break
+
+    if test is None:
+        stem = os.path.splitext(filename)[0]
+        test = IGTTestMeta(name=stem, filename=filename)
+
+    comment_subtests = {subtest.name for subtest in test.subtests}
+
+    standalone_subtests = _parse_standalone_subtests(source)
+    _scan_subtest_calls(source, test, comment_subtests)
+    _merge_standalone_subtests(test, comment_subtests, standalone_subtests)
 
     # Extract subtest bodies and parse steps (only if enabled)
     if extract_steps:

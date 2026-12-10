@@ -91,11 +91,11 @@ _VERSION_RE = re.compile(
 
 def _read_version(filepath):
     try:
-        with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                m = _VERSION_RE.search(line)
-                if m:
-                    return m.group(1)
+        with open(filepath, "r", encoding="utf-8", errors="replace") as version_file:
+            for line in version_file:
+                version_match = _VERSION_RE.search(line)
+                if version_match:
+                    return version_match.group(1)
     except OSError as exc:
         log.warning("cdoc: cannot read version file %s: %s", filepath, exc)
     return None
@@ -113,6 +113,7 @@ _BACKTICK_FILE_RE = re.compile(
 
 @dataclass
 class SymbolEntry:
+    """Cross-reference target for a registered symbol."""
     name: str
     kind: SymbolKind
     page_uri: str
@@ -122,6 +123,7 @@ class SymbolEntry:
 
 @dataclass
 class SourceGroup:
+    """Configuration and discovered content for one source tree."""
     root: str
     nav_title: str = "API Reference"
     output_dir: str = "API Reference"
@@ -143,6 +145,7 @@ class SourceGroup:
 
 
 class CdocConfig(MkDocsConfig):
+    """MkDocs configuration schema for the cdoc plugin."""
     source_root = config_options.Type(str, default="")
     clang_args = config_options.Type(list, default=[])
     sources = config_options.Type(list, default=[])
@@ -175,18 +178,19 @@ class CdocConfig(MkDocsConfig):
 
 
 def _discover_sources(root, extensions, exclude):
-    out = []
-    exts = [e if e.startswith(".") else f".{e}" for e in extensions]
-    for dirpath, _, fnames in os.walk(root):
-        for fn in sorted(fnames):
-            _, ext = os.path.splitext(fn)
-            if ext.lower() not in exts:
+    """Find matching source files while respecting exclusion patterns."""
+    source_paths = []
+    allowed_extensions = [e if e.startswith(".") else f".{e}" for e in extensions]
+    for directory, _, filenames in os.walk(root):
+        for filename in sorted(filenames):
+            _, ext = os.path.splitext(filename)
+            if ext.lower() not in allowed_extensions:
                 continue
-            rel = os.path.relpath(os.path.join(dirpath, fn), root)
-            if any(fnmatch.fnmatch(fn, p) or fnmatch.fnmatch(rel, p) for p in exclude):
+            relative_path = os.path.relpath(os.path.join(directory, filename), root)
+            if any(fnmatch.fnmatch(filename, exclude_pattern) or fnmatch.fnmatch(relative_path, exclude_pattern) for exclude_pattern in exclude):
                 continue
-            out.append(rel)
-    return out
+            source_paths.append(relative_path)
+    return source_paths
 
 
 def _source_rel_to_md_uri(rel, output_dir):
@@ -195,6 +199,7 @@ def _source_rel_to_md_uri(rel, output_dir):
 
 class CdocPlugin(BasePlugin[CdocConfig]):
 
+    """Discover, parse, index, and render C/C++ documentation during a MkDocs build."""
     def __init__(self):
         super().__init__()
         self._cache = {}
@@ -211,32 +216,34 @@ class CdocPlugin(BasePlugin[CdocConfig]):
     # ── Symbol registry ──
 
     def _register_symbols(self, docs, page_uri, group=None):
-        gtitle = group.nav_title if group else ""
+        """Index documented symbols and their qualified member names."""
+        group_title = group.nav_title if group else ""
         for doc in docs:
-            aid = anchor_id(doc)
+            symbol_anchor = anchor_id(doc)
             entry = SymbolEntry(
-                name=doc.name, kind=doc.kind, page_uri=page_uri, anchor=aid, group_title=gtitle
+                name=doc.name, kind=doc.kind, page_uri=page_uri, anchor=symbol_anchor, group_title=group_title
             )
             if doc.name not in self._symbols:
                 self._symbols[doc.name] = entry
                 self._symbol_names.add(doc.name)
             for member in doc.members:
-                maid = anchor_id(member)
-                mentry = SymbolEntry(
+                member_anchor = anchor_id(member)
+                member_entry = SymbolEntry(
                     name=member.name,
                     kind=member.kind,
                     page_uri=page_uri,
-                    anchor=maid,
-                    group_title=gtitle,
+                    anchor=member_anchor,
+                    group_title=group_title,
                 )
                 qualified = f"{doc.name}.{member.name}"
                 if member.name not in self._symbols:
-                    self._symbols[member.name] = mentry
+                    self._symbols[member.name] = member_entry
                     self._symbol_names.add(member.name)
-                self._symbols[qualified] = mentry
+                self._symbols[qualified] = member_entry
                 self._symbol_names.add(qualified)
 
     def _resolve_xref(self, name, current_page_uri=None):
+        """Resolve a registered name to a page-relative documentation link."""
         clean = name.strip()
         if clean.endswith("()"):
             clean = clean[:-2]
@@ -266,7 +273,7 @@ class CdocPlugin(BasePlugin[CdocConfig]):
                 else:
                     current_dir = current_page_uri.removesuffix(".md") + "/"
                 from_dir = current_dir  # we're "inside" this directory
-                rel = (
+                relative_url = (
                     os.path.relpath(target_dir.rstrip("/"), from_dir.rstrip("/")).replace(
                         os.sep, "/"
                     )
@@ -274,17 +281,18 @@ class CdocPlugin(BasePlugin[CdocConfig]):
                 )
             else:
                 from_dir = os.path.dirname(current_page_uri)
-                rel = os.path.relpath(target, from_dir).replace(os.sep, "/")
+                relative_url = os.path.relpath(target, from_dir).replace(os.sep, "/")
         else:
-            rel = target
+            relative_url = target
 
         # Build the final URL with ?h= highlight parameter and anchor
         if anchor:
-            return f"{rel}?h={clean}#{anchor}"
-        return rel
+            return f"{relative_url}?h={clean}#{anchor}"
+        return relative_url
 
     def _apply_xrefs(self, markdown, current_page_uri=None):
         # Keep example cards safe from cross-reference rewriting
+        """Resolve references, preserve example cards, and sanitize rendered output."""
         _EXAMPLE_CARD_RE = re.compile(r'<div class="hm-example">.*?</div>', re.DOTALL)
         protected = {}
         counter = [0]
@@ -311,8 +319,8 @@ class CdocPlugin(BasePlugin[CdocConfig]):
             text = self._auto_xref_backticks(text, current_page_uri)
 
         # Put the example cards back
-        for key, val in protected.items():
-            text = text.replace(key, val)
+        for key, protected_html in protected.items():
+            text = text.replace(key, protected_html)
 
         # MkDocs skips markdown inside raw HTML, so we convert
         # links and backtick spans to proper HTML ourselves
@@ -420,18 +428,18 @@ class CdocPlugin(BasePlugin[CdocConfig]):
     def _extract_code_usages(self, func_name, group, max_results=3):
         """Find up to max_results call sites of func_name across all source groups."""
         usages = []
-        call_pat = re.compile(r"\b" + re.escape(func_name) + r"\s*\(")
-        for g in self._groups:
-            for rel in g.discovered:
-                abspath = os.path.join(g.root, rel)
+        call_pattern = re.compile(r"\b" + re.escape(func_name) + r"\s*\(")
+        for source_group in self._groups:
+            for relative_path in source_group.discovered:
+                absolute_path = os.path.join(source_group.root, relative_path)
                 try:
-                    with open(abspath, "r", encoding="utf-8", errors="replace") as f:
-                        lines = f.readlines()
+                    with open(absolute_path, "r", encoding="utf-8", errors="replace") as source_file:
+                        lines = source_file.readlines()
                 except OSError:
                     continue
 
-                for i, line in enumerate(lines):
-                    if not call_pat.search(line):
+                for call_line_index, line in enumerate(lines):
+                    if not call_pattern.search(line):
                         continue
                     stripped = line.strip()
 
@@ -440,11 +448,11 @@ class CdocPlugin(BasePlugin[CdocConfig]):
                         continue
                     # Skip lines inside block comments
                     in_comment = False
-                    for j in range(max(0, i - 5), i):
-                        lj = lines[j].strip()
-                        if "/*" in lj:
+                    for previous_index in range(max(0, call_line_index - 5), call_line_index):
+                        previous_line = lines[previous_index].strip()
+                        if "/*" in previous_line:
                             in_comment = True
-                        if "*/" in lj:
+                        if "*/" in previous_line:
                             in_comment = False
                     if in_comment:
                         continue
@@ -461,9 +469,9 @@ class CdocPlugin(BasePlugin[CdocConfig]):
                     if stripped.startswith("#"):
                         continue
 
-                    snippet_lines, start_line = self._extract_snippet(lines, i)
+                    snippet_lines, start_line = self._extract_snippet(lines, call_line_index)
                     if snippet_lines:
-                        usages.append((rel, start_line + 1, snippet_lines))
+                        usages.append((relative_path, start_line + 1, snippet_lines))
                         if len(usages) >= max_results:
                             return usages
         return usages
@@ -475,20 +483,20 @@ class CdocPlugin(BasePlugin[CdocConfig]):
         # Walk backwards to find enclosing function/block start
         start = call_idx
         brace_depth = 0
-        for j in range(call_idx, max(-1, call_idx - 80), -1):
-            s = lines[j]
-            brace_depth += s.count("}") - s.count("{")
+        for scan_index in range(call_idx, max(-1, call_idx - 80), -1):
+            source_line = lines[scan_index]
+            brace_depth += source_line.count("}") - source_line.count("{")
             if brace_depth < 0:
                 # Found opening brace of enclosing block
                 # Look one more line back for the function signature
                 if (
-                    j > 0
-                    and lines[j - 1].strip()
-                    and not lines[j - 1].strip().startswith(("/*", "*", "//", "#"))
+                    scan_index > 0
+                    and lines[scan_index - 1].strip()
+                    and not lines[scan_index - 1].strip().startswith(("/*", "*", "//", "#"))
                 ):
-                    start = j - 1
+                    start = scan_index - 1
                 else:
-                    start = j
+                    start = scan_index
                 break
         else:
             start = max(0, call_idx - context)
@@ -496,11 +504,11 @@ class CdocPlugin(BasePlugin[CdocConfig]):
         # Walk forwards to find end of the statement/block
         end = call_idx
         brace_depth = 0
-        for j in range(start, min(total, call_idx + 80)):
-            s = lines[j]
-            brace_depth += s.count("{") - s.count("}")
-            if j > call_idx and brace_depth <= 0:
-                end = j
+        for scan_index in range(start, min(total, call_idx + 80)):
+            source_line = lines[scan_index]
+            brace_depth += source_line.count("{") - source_line.count("}")
+            if scan_index > call_idx and brace_depth <= 0:
+                end = scan_index
                 break
         else:
             end = min(total - 1, call_idx + context)
@@ -511,7 +519,7 @@ class CdocPlugin(BasePlugin[CdocConfig]):
             start = max(start, call_idx - 15)
             end = min(end, call_idx + 15)
 
-        snippet = [ln.rstrip("\n") for ln in lines[start : end + 1]]
+        snippet = [snippet_line.rstrip("\n") for snippet_line in lines[start : end + 1]]
         # Dedent
         if snippet:
             import textwrap
@@ -533,10 +541,10 @@ class CdocPlugin(BasePlugin[CdocConfig]):
             return ""
 
         parts = ["", "#### Example usage in code", "", '<div class="hm-appendix">', ""]
-        for rel, line_no, snippet in code_usages:
+        for relative_path, line_no, snippet in code_usages:
             code_text = "\n".join(snippet)
             code_text = code_text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-            label_text = f"{rel}:{line_no}"
+            label_text = f"{relative_path}:{line_no}"
             card = (
                 f'<div class="hm-example">'
                 f'<span class="hm-example-label">{label_text}</span>'
@@ -560,8 +568,9 @@ class CdocPlugin(BasePlugin[CdocConfig]):
     # ── Source group configuration ──
 
     def _build_groups(self, config_dir):
-        raw = self.config.get("sources", [])
-        if not raw:
+        """Normalize single-root and multi-root source configuration."""
+        source_entries = self.config.get("sources", [])
+        if not source_entries:
             root = self.config.get("source_root", "") or "."
             if not os.path.isabs(root):
                 root = os.path.normpath(os.path.join(config_dir, root))
@@ -585,17 +594,17 @@ class CdocPlugin(BasePlugin[CdocConfig]):
 
         groups = []
         global_clang = self.config.get("clang_args", [])
-        for i, entry in enumerate(raw):
+        for entry_index, entry in enumerate(source_entries):
             if isinstance(entry, str):
                 entry = {"root": entry}
             if not isinstance(entry, dict) or "root" not in entry:
-                log.error("cdoc: bad sources[%d], skipping", i)
+                log.error("cdoc: bad sources[%d], skipping", entry_index)
                 continue
             root = entry["root"]
             if not os.path.isabs(root):
                 root = os.path.normpath(os.path.join(config_dir, root))
-            extra = entry.get("clang_args")
-            merged = list(global_clang) + (list(extra) if extra else [])
+            extra_clang_args = entry.get("clang_args")
+            merged_clang_args = list(global_clang) + (list(extra_clang_args) if extra_clang_args else [])
             basename = os.path.basename(root.rstrip("/").rstrip(os.sep)) or "src"
 
             # IGT config: support both nested "igt:" and flat "test_*" keys
@@ -618,7 +627,7 @@ class CdocPlugin(BasePlugin[CdocConfig]):
                     output_dir=entry.get("output_dir", f"api/{basename}"),
                     extensions=entry.get("extensions", self.config["autodoc_extensions"]),
                     exclude=entry.get("exclude", self.config["autodoc_exclude"]),
-                    clang_args=merged,
+                    clang_args=merged_clang_args,
                     generate_index=entry.get("index", self.config["autodoc_index"]),
                     custom_index_pages=list(entry.get("custom_index_pages", [])),
                     pages=list(entry.get("pages", [])),
@@ -636,6 +645,7 @@ class CdocPlugin(BasePlugin[CdocConfig]):
         return groups
 
     def _discover_and_register(self, group):
+        """Discover a source group, register its symbols, and plan generated pages."""
         group.discovered = []
         group.generated_pages = {}
         if not os.path.isdir(group.root):
@@ -644,79 +654,81 @@ class CdocPlugin(BasePlugin[CdocConfig]):
         group.discovered = _discover_sources(group.root, group.extensions, group.exclude)
         log.info("cdoc: [%s] %d files in %s", group.nav_title, len(group.discovered), group.root)
 
-        for rel in group.discovered:
-            uri = _source_rel_to_md_uri(rel, group.output_dir)
-            abspath = os.path.normpath(os.path.join(group.root, rel))
-            group.generated_pages[uri] = abspath
-            self._pages[uri] = (abspath, group)
+        for relative_path in group.discovered:
+            uri = _source_rel_to_md_uri(relative_path, group.output_dir)
+            absolute_path = os.path.normpath(os.path.join(group.root, relative_path))
+            group.generated_pages[uri] = absolute_path
+            self._pages[uri] = (absolute_path, group)
 
-            docs = self._parse(abspath, group)
-            self._register_file_symbol(rel, uri, group)
+            docs = self._parse(absolute_path, group)
+            self._register_file_symbol(relative_path, uri, group)
 
             if group.test_mode == "igt":
-                tmeta = parse_igt_test_file(abspath, extract_steps=group.extract_test_steps)
-                group.test_metas[rel] = tmeta
-                self._register_test_symbols(tmeta, uri, group)
+                test_metadata = parse_igt_test_file(absolute_path, extract_steps=group.extract_test_steps)
+                group.test_metas[relative_path] = test_metadata
+                self._register_test_symbols(test_metadata, uri, group)
                 # Only register parsed symbols (functions, structs, etc.)
                 # when there is no test metadata — _mk_test_page skips
                 # rendering them when tmeta exists, so the anchors
                 # would not exist on the page and cause 404s.
-                if not tmeta:
+                if not test_metadata:
                     self._register_symbols(docs, uri, group)
             else:
                 self._register_symbols(docs, uri, group)
 
         if group.generate_index and group.discovered:
-            idx = f"{group.output_dir}/index.md"
-            group.generated_pages[idx] = "__INDEX__"
-            self._pages[idx] = ("__INDEX__", group)
+            index_uri = f"{group.output_dir}/index.md"
+            group.generated_pages[index_uri] = "__INDEX__"
+            self._pages[index_uri] = ("__INDEX__", group)
 
         if group.test_mode == "igt" and group.test_group_by:
             for field_name in group.test_group_by:
                 slug = field_name.lower().replace(" ", "_").replace("-", "_")
-                guri = f"{group.output_dir}/by-{slug}.md"
-                group.generated_pages[guri] = f"__GROUP__{field_name}"
-                self._pages[guri] = (f"__GROUP__{field_name}", group)
+                group_page_uri = f"{group.output_dir}/by-{slug}.md"
+                group.generated_pages[group_page_uri] = f"__GROUP__{field_name}"
+                self._pages[group_page_uri] = (f"__GROUP__{field_name}", group)
 
     def _register_test_symbols(self, tmeta, page_uri, group):
-        gtitle = group.nav_title if group else ""
-        tanchor = f"test-{tmeta.name}"
-        tentry = SymbolEntry(
+        """Register IGT tests and qualified subtest references."""
+        group_title = group.nav_title if group else ""
+        test_anchor = f"test-{tmeta.name}"
+        test_entry = SymbolEntry(
             name=tmeta.name,
             kind=SymbolKind.TEST,
             page_uri=page_uri,
-            anchor=tanchor,
-            group_title=gtitle,
+            anchor=test_anchor,
+            group_title=group_title,
         )
         if tmeta.name not in self._symbols:
-            self._symbols[tmeta.name] = tentry
+            self._symbols[tmeta.name] = test_entry
             self._symbol_names.add(tmeta.name)
 
         for sub in tmeta.subtests:
-            sanchor = f"subtest-{sub.name}"
+            subtest_anchor = f"subtest-{sub.name}"
             qualified = f"{tmeta.name}@{sub.name}"
-            sentry = SymbolEntry(
+            subtest_entry = SymbolEntry(
                 name=sub.name,
                 kind=SymbolKind.SUBTEST,
                 page_uri=page_uri,
-                anchor=sanchor,
-                group_title=gtitle,
+                anchor=subtest_anchor,
+                group_title=group_title,
             )
-            self._symbols[qualified] = sentry
+            self._symbols[qualified] = subtest_entry
             self._symbol_names.add(qualified)
             if sub.name not in self._symbols:
-                self._symbols[sub.name] = sentry
+                self._symbols[sub.name] = subtest_entry
                 self._symbol_names.add(sub.name)
 
     def _register_file_symbol(self, rel, page_uri, group):
-        gtitle = group.nav_title if group else ""
+        """Index file names and suppress ambiguous unqualified references."""
+        group_title = group.nav_title if group else ""
         basename = os.path.basename(rel)
         # Qualified form: group_output_dir_basename/filename e.g. "core/engine.h"
         # Use the last component of output_dir as the group qualifier
         group_slug = os.path.basename(group.output_dir.rstrip("/"))
         qualified = f"{group_slug}/{basename}"
         entry = SymbolEntry(
-            name=basename, kind=SymbolKind.FILE, page_uri=page_uri, anchor="", group_title=gtitle
+            name=basename, kind=SymbolKind.FILE, page_uri=page_uri, anchor="", group_title=group_title
         )
         # Always register qualified form
         self._symbols[qualified] = entry
@@ -737,6 +749,7 @@ class CdocPlugin(BasePlugin[CdocConfig]):
                 self._ambiguous_files.add(basename)
 
     def _build_nav_tree(self, group):
+        """Build navigation entries for one source group."""
         nav = []
         if group.generate_index:
             nav.append({"Overview": f"{group.output_dir}/index.md"})
@@ -753,23 +766,24 @@ class CdocPlugin(BasePlugin[CdocConfig]):
         return nav
 
     def _inject_nav(self, config):
+        """Insert or replace the generated API section in MkDocs navigation."""
         top_title = self.config["autodoc_nav_title"]
-        out_dir = self.config["autodoc_output_dir"]
+        output_directory = self.config["autodoc_output_dir"]
 
         if len(self._groups) == 1:
-            g = self._groups[0]
-            if not g.discovered:
+            source_group = self._groups[0]
+            if not source_group.discovered:
                 return
-            tree = self._build_nav_tree(g)
+            tree = self._build_nav_tree(source_group)
             if self._version or self.config.get("project_name"):
-                tree.insert(0, {"Overview": f"{out_dir}/index.md"})
+                tree.insert(0, {"Overview": f"{output_directory}/index.md"})
             section = {top_title: tree}
         else:
-            children = [{"Overview": f"{out_dir}/index.md"}]
-            for g in self._groups:
-                if not g.discovered:
+            children = [{"Overview": f"{output_directory}/index.md"}]
+            for source_group in self._groups:
+                if not source_group.discovered:
                     continue
-                children.append({g.nav_title: self._build_nav_tree(g)})
+                children.append({source_group.nav_title: self._build_nav_tree(source_group)})
             if len(children) <= 1:
                 return
             section = {top_title: children}
@@ -778,16 +792,16 @@ class CdocPlugin(BasePlugin[CdocConfig]):
         if nav is None:
             config["nav"] = [section]
             return
-        for i, item in enumerate(nav):
+        for nav_index, item in enumerate(nav):
             if isinstance(item, dict) and top_title in item:
-                nav[i] = section
+                nav[nav_index] = section
                 return
         nav.append(section)
 
     # ── MkDocs lifecycle hooks ──
 
-    def on_config(self, config, **kwargs):
-        config_dir = os.path.dirname(config.get("config_file_path", "")) or os.getcwd()
+    def _log_parser_configuration(self):
+        """Report which parsing backend is configured and available."""
         parser_mode = self.config.get("parser", "auto")
         # Log parser configuration up front
         clang_status = "available" if CLANG_AVAILABLE else "not installed"
@@ -806,6 +820,11 @@ class CdocPlugin(BasePlugin[CdocConfig]):
                 log.error("cdoc: clang not found and fallback_parser is disabled")
         elif parser_mode == "regex":
             log.info("cdoc: using regex parser (clang skipped)")
+
+    def on_config(self, config, **kwargs):
+        """Reset build state, discover sources, and prepare the navigation."""
+        config_dir = os.path.dirname(config.get("config_file_path", "")) or os.getcwd()
+        self._log_parser_configuration()
 
         self._cache.clear()
         self._pages.clear()
@@ -827,19 +846,19 @@ class CdocPlugin(BasePlugin[CdocConfig]):
             pass
 
         self._version = None
-        vf = self.config.get("version_file", "")
-        if vf:
-            if not os.path.isabs(vf):
-                vf = os.path.normpath(os.path.join(config_dir, vf))
-            self._version = _read_version(vf)
+        version_file = self.config.get("version_file", "")
+        if version_file:
+            if not os.path.isabs(version_file):
+                version_file = os.path.normpath(os.path.join(config_dir, version_file))
+            self._version = _read_version(version_file)
             if self._version:
-                log.info("cdoc: project version %s (from %s)", self._version, vf)
+                log.info("cdoc: project version %s (from %s)", self._version, version_file)
 
         if not self.config["autodoc"]:
             return config
 
-        for g in self._groups:
-            self._discover_and_register(g)
+        for source_group in self._groups:
+            self._discover_and_register(source_group)
 
         if len(self._groups) > 1:
             top_uri = f"{self.config['autodoc_output_dir']}/index.md"
@@ -847,62 +866,64 @@ class CdocPlugin(BasePlugin[CdocConfig]):
 
         self._inject_nav(config)
 
-        nsym = len(self._symbols)
-        if nsym:
-            log.info("cdoc: symbol registry built, %d symbols indexed", nsym)
+        symbol_count = len(self._symbols)
+        if symbol_count:
+            log.info("cdoc: symbol registry built, %d symbols indexed", symbol_count)
 
         return config
 
     def on_files(self, files, *, config, **kwargs):
+        """Expose generated pages to MkDocs and hide embedded custom index pages."""
         for uri in sorted(self._pages):
             try:
-                f = File.generated(config, uri, content="", inclusion=InclusionLevel.NOT_IN_NAV)
+                generated_file = File.generated(config, uri, content="", inclusion=InclusionLevel.NOT_IN_NAV)
             except (AttributeError, TypeError):
-                f = File(
+                generated_file = File(
                     uri,
                     config["docs_dir"],
                     config["site_dir"],
                     config.get("use_directory_urls", True),
                     inclusion=InclusionLevel.NOT_IN_NAV,
                 )
-                dest = os.path.join(config["docs_dir"], uri)
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
-                open(dest, "w").close()
-                self._tmpfiles.append(dest)
-            f.edit_uri = None
-            files.append(f)
+                destination = os.path.join(config["docs_dir"], uri)
+                os.makedirs(os.path.dirname(destination), exist_ok=True)
+                open(destination, "w").close()
+                self._tmpfiles.append(destination)
+            generated_file.edit_uri = None
+            files.append(generated_file)
 
         # Mark custom_index_pages files as NOT_IN_NAV so MkDocs
         # doesn't warn about them missing from the nav config
         custom_pages = set()
         docs_dir = config["docs_dir"]
-        for g in self._groups:
-            for p in g.custom_index_pages:
-                custom_pages.add(p)
-        for p in self.config.get("custom_index_pages", []):
-            custom_pages.add(p)
+        for source_group in self._groups:
+            for page_path in source_group.custom_index_pages:
+                custom_pages.add(page_path)
+        for page_path in self.config.get("custom_index_pages", []):
+            custom_pages.add(page_path)
         if custom_pages:
             # Normalize to paths relative to docs_dir for matching
             normalized = set()
-            for p in custom_pages:
-                abspath = p
-                if not os.path.isabs(abspath):
-                    abspath = os.path.normpath(os.path.join(self._config_dir, p))
+            for page_path in custom_pages:
+                absolute_path = page_path
+                if not os.path.isabs(absolute_path):
+                    absolute_path = os.path.normpath(os.path.join(self._config_dir, page_path))
                 # If the file is inside docs_dir, compute relative path
                 try:
-                    rel = os.path.relpath(abspath, docs_dir)
-                    if not rel.startswith(".."):
-                        normalized.add(rel.replace(os.sep, "/"))
+                    relative_path = os.path.relpath(absolute_path, docs_dir)
+                    if not relative_path.startswith(".."):
+                        normalized.add(relative_path.replace(os.sep, "/"))
                 except ValueError:
                     pass
-            for f in files:
-                src = (getattr(f, "src_path", None) or "").replace(os.sep, "/")
-                if src in normalized:
-                    f.inclusion = InclusionLevel.NOT_IN_NAV
+            for generated_file in files:
+                source_path = (getattr(generated_file, "src_path", None) or "").replace(os.sep, "/")
+                if source_path in normalized:
+                    generated_file.inclusion = InclusionLevel.NOT_IN_NAV
 
         return files
 
     def on_page_markdown(self, markdown, *, page, config, files, **kwargs):
+        """Render generated pages or expand directives in user-authored pages."""
         src_uri = getattr(page.file, "src_uri", None) or page.file.src_path
 
         if src_uri in self._pages:
@@ -926,42 +947,47 @@ class CdocPlugin(BasePlugin[CdocConfig]):
                         total,
                     )
 
-            target, group = self._pages[src_uri]
-            if target == "__TOP_INDEX__":
-                md = self._mk_top_index()
-                return self._apply_xrefs(md, src_uri)
-            if target == "__INDEX__":
-                md = self._mk_index(group)
-                return self._apply_xrefs(md, src_uri)
-            if isinstance(target, str) and target.startswith("__GROUP__"):
-                field_name = target[len("__GROUP__") :]
-                md = self._mk_group_page(group, field_name, src_uri)
-                return self._apply_xrefs(md, src_uri)
-            if group.test_mode == "igt":
-                rel = os.path.relpath(target, group.root)
-                tmeta = group.test_metas.get(rel)
-                md = self._mk_test_page(target, group, tmeta)
-            else:
-                md = self._mk_page(target, group)
-            return self._apply_xrefs(md, src_uri)
+            return self._render_generated_page(src_uri)
 
-        md = _DIRECTIVE_RE.sub(lambda m: self._handle_directive(m, page), markdown)
-        return self._apply_xrefs(md, src_uri)
+        markdown_text = _DIRECTIVE_RE.sub(lambda m: self._handle_directive(m, page), markdown)
+        return self._apply_xrefs(markdown_text, src_uri)
+
+    def _render_generated_page(self, src_uri):
+        """Dispatch a generated page to its renderer and resolve cross-references."""
+        target, group = self._pages[src_uri]
+        if target == "__TOP_INDEX__":
+            markdown_text = self._mk_top_index()
+            return self._apply_xrefs(markdown_text, src_uri)
+        if target == "__INDEX__":
+            markdown_text = self._mk_index(group)
+            return self._apply_xrefs(markdown_text, src_uri)
+        if isinstance(target, str) and target.startswith("__GROUP__"):
+            field_name = target[len("__GROUP__") :]
+            markdown_text = self._mk_group_page(group, field_name, src_uri)
+            return self._apply_xrefs(markdown_text, src_uri)
+        if group.test_mode == "igt":
+            relative_path = os.path.relpath(target, group.root)
+            test_metadata = group.test_metas.get(relative_path)
+            markdown_text = self._mk_test_page(target, group, test_metadata)
+        else:
+            markdown_text = self._mk_page(target, group)
+        return self._apply_xrefs(markdown_text, src_uri)
 
     def on_post_build(self, *, config, **kwargs):
+        """Remove temporary source files used with older MkDocs versions."""
         docs_dir = config["docs_dir"]
-        for p in self._tmpfiles:
+        for temporary_path in self._tmpfiles:
             try:
-                os.remove(p)
+                os.remove(temporary_path)
             except OSError:
                 pass
-            d = os.path.dirname(p)
-            while d != docs_dir:
+            directory = os.path.dirname(temporary_path)
+            while directory != docs_dir:
                 try:
-                    os.rmdir(d)
+                    os.rmdir(directory)
                 except OSError:
                     break
-                d = os.path.dirname(d)
+                directory = os.path.dirname(directory)
 
     # ── A–Z navigation bar ──
 
@@ -1012,15 +1038,15 @@ background:var(--md-code-bg-color,#f5f5f5);border-radius:3px}
 </style>"""
 
     def _group_symbols(self, group):
-        return {n: e for n, e in self._symbols.items() if e.group_title == group.nav_title}
+        return {symbol_name: symbol_entry for symbol_name, symbol_entry in self._symbols.items() if symbol_entry.group_title == group.nav_title}
 
     def _active_letters(self, group):
-        syms = self._group_symbols(group)
+        symbols = self._group_symbols(group)
         letters = set()
-        for n, e in syms.items():
-            if not n or "@" in n or "/" in n or e.kind == SymbolKind.FILE:
+        for symbol_name, symbol_entry in symbols.items():
+            if not symbol_name or "@" in symbol_name or "/" in symbol_name or symbol_entry.kind == SymbolKind.FILE:
                 continue
-            sort_name = n.lstrip("_")
+            sort_name = symbol_name.lstrip("_")
             if sort_name and sort_name[0].isalpha():
                 letters.add(sort_name[0].upper())
         return letters
@@ -1028,25 +1054,25 @@ background:var(--md-code-bg-color,#f5f5f5);border-radius:3px}
     def _az_bar(self, group, index_uri=None, current_uri=None, use_directory_urls=True):
         active = self._active_letters(group)
         parts = []
-        for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
-            if ch in active:
+        for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+            if letter in active:
                 if index_uri and current_uri and current_uri != index_uri:
                     if use_directory_urls:
-                        cur_html_dir = os.path.dirname(current_uri).replace(os.sep, "/")
-                        cur_html_dir += "/" + os.path.splitext(os.path.basename(current_uri))[0]
-                        idx_html_dir = os.path.dirname(index_uri).replace(os.sep, "/")
-                        rel = os.path.relpath(idx_html_dir, cur_html_dir).replace(os.sep, "/")
-                        if not rel.endswith("/"):
-                            rel += "/"
+                        current_html_directory = os.path.dirname(current_uri).replace(os.sep, "/")
+                        current_html_directory += "/" + os.path.splitext(os.path.basename(current_uri))[0]
+                        index_html_directory = os.path.dirname(index_uri).replace(os.sep, "/")
+                        relative_url = os.path.relpath(index_html_directory, current_html_directory).replace(os.sep, "/")
+                        if not relative_url.endswith("/"):
+                            relative_url += "/"
                     else:
                         target_html = index_uri.replace(".md", ".html")
-                        cur_dir = os.path.dirname(current_uri)
-                        rel = os.path.relpath(target_html, cur_dir).replace(os.sep, "/")
-                    parts.append(f'<a href="{rel}#{ch}">{ch}</a>')
+                        current_directory = os.path.dirname(current_uri)
+                        relative_url = os.path.relpath(target_html, current_directory).replace(os.sep, "/")
+                    parts.append(f'<a href="{relative_url}#{letter}">{letter}</a>')
                 else:
-                    parts.append(f'<a href="#{ch}">{ch}</a>')
+                    parts.append(f'<a href="#{letter}">{letter}</a>')
             else:
-                parts.append(f'<span class="x">{ch}</span>')
+                parts.append(f'<span class="x">{letter}</span>')
         return self._AZ_CSS + '\n<div class="hm-idx">\n' + "\n".join(parts) + "\n</div>\n\n"
 
     # ── Page rendering ──
@@ -1063,11 +1089,12 @@ background:var(--md-code-bg-color,#f5f5f5);border-radius:3px}
         )
 
     def _mk_page(self, abspath, group):
-        rel = os.path.relpath(abspath, group.root)
+        """Build an API page for one source file."""
+        relative_path = os.path.relpath(abspath, group.root)
         docs = self._parse(abspath, group)
-        ext = os.path.splitext(abspath)[1]
-        cfg = self._rcfg("cpp" if ext.lower() in _CPP_EXTS else "c")
-        cfg.heading_level = 2
+        extension = os.path.splitext(abspath)[1]
+        render_config = self._rcfg("cpp" if extension.lower() in _CPP_EXTS else "c")
+        render_config.heading_level = 2
 
         page_uri = None
         for uri, (path, _) in self._pages.items():
@@ -1079,50 +1106,55 @@ background:var(--md-code-bg-color,#f5f5f5);border-radius:3px}
             group, index_uri=index_uri, current_uri=page_uri, use_directory_urls=self._use_dir_urls
         )
 
-        header = f"# {os.path.basename(rel)}\n\nSource file: `{rel.replace(os.sep, '/')}`\n\n"
+        header = f"# {os.path.basename(relative_path)}\n\nSource file: `{relative_path.replace(os.sep, '/')}`\n\n"
         if not docs:
             return header + bar + "---\n\n_No documented symbols found in this file._"
 
         # Render each doc with optional appendix
         rendered_parts = []
         for doc in docs:
-            rendered = render_doc(doc, cfg)
-            if doc.kind in (SymbolKind.FUNCTION, SymbolKind.MACRO_FUNCTION):
-                # Check if renderer already emitted HowTo/Notes from comment
-                has_comment_appendix = "<!-- APPENDIX_RENDER_START -->" in rendered
-                code_appendix = ""
-                if self.config["appendix_code_usages"]:
-                    code_appendix = self._render_appendix(doc.name, group)
-
-                if has_comment_appendix or code_appendix:
-                    # Build unified Appendix heading
-                    appendix_parts = ["", "### Appendix", ""]
-
-                    # Extract HowTo/Notes from rendered markdown
-                    if has_comment_appendix:
-                        _, _, rest = rendered.partition("<!-- APPENDIX_RENDER_START -->")
-                        comment_appendix, _, after = rest.partition("<!-- APPENDIX_RENDER_END -->")
-                        # Remove markers from rendered
-                        rendered = (
-                            rendered[: rendered.index("<!-- APPENDIX_RENDER_START -->")] + after
-                        )
-                        appendix_parts.append(comment_appendix.strip())
-                        appendix_parts.append("")
-
-                    # Add code usages between HowTo and Notes if both exist
-                    if code_appendix:
-                        appendix_parts.append(code_appendix)
-
-                    rendered += "\n".join(appendix_parts)
-
-            rendered_parts.append(rendered)
+            rendered_parts.append(self._render_symbol_with_appendix(doc, render_config, group))
 
         return header + bar + "---\n\n" + "\n---\n\n".join(rendered_parts)
 
+    def _render_symbol_with_appendix(self, doc, cfg, group):
+        """Render a symbol and combine its optional comment and usage appendices."""
+        rendered = render_doc(doc, cfg)
+        if doc.kind in (SymbolKind.FUNCTION, SymbolKind.MACRO_FUNCTION):
+            # Check if renderer already emitted HowTo/Notes from comment
+            has_comment_appendix = "<!-- APPENDIX_RENDER_START -->" in rendered
+            code_appendix = ""
+            if self.config["appendix_code_usages"]:
+                code_appendix = self._render_appendix(doc.name, group)
+
+            if has_comment_appendix or code_appendix:
+                # Build unified Appendix heading
+                appendix_parts = ["", "### Appendix", ""]
+
+                # Extract HowTo/Notes from rendered markdown
+                if has_comment_appendix:
+                    _, _, rest = rendered.partition("<!-- APPENDIX_RENDER_START -->")
+                    comment_appendix, _, after = rest.partition("<!-- APPENDIX_RENDER_END -->")
+                    # Remove markers from rendered
+                    rendered = (
+                        rendered[: rendered.index("<!-- APPENDIX_RENDER_START -->")] + after
+                    )
+                    appendix_parts.append(comment_appendix.strip())
+                    appendix_parts.append("")
+
+                # Add code usages between HowTo and Notes if both exist
+                if code_appendix:
+                    appendix_parts.append(code_appendix)
+
+                rendered += "\n".join(appendix_parts)
+
+        return rendered
+
     def _mk_top_index(self):
+        """Build the project-level overview across all source groups."""
         top_title = self.config["autodoc_nav_title"]
-        proj = self.config.get("project_name", "") or top_title
-        lines = [f"# API Reference for {proj}", ""]
+        project_name = self.config.get("project_name", "") or top_title
+        lines = [f"# API Reference for {project_name}", ""]
 
         if self._version:
             lines += [
@@ -1134,45 +1166,45 @@ background:var(--md-code-bg-color,#f5f5f5);border-radius:3px}
                 "",
             ]
 
-        nsym = len(self._symbols)
-        ngroups = sum(1 for g in self._groups if g.discovered)
+        symbol_count = len(self._symbols)
+        group_count = sum(1 for source_group in self._groups if source_group.discovered)
         lines += [
-            f"This reference covers {nsym} documented symbols "
-            f"across {ngroups} source {'group' if ngroups == 1 else 'groups'}.",
+            f"This reference covers {symbol_count} documented symbols "
+            f"across {group_count} source {'group' if group_count == 1 else 'groups'}.",
             "",
         ]
 
         lines += ["## Sources", ""]
-        for g in self._groups:
-            if not g.discovered:
+        for source_group in self._groups:
+            if not source_group.discovered:
                 continue
-            nfiles = len(g.discovered)
-            idx_uri = f"{g.output_dir}/index.md"
+            file_count = len(source_group.discovered)
+            index_uri = f"{source_group.output_dir}/index.md"
             top_uri = f"{self.config['autodoc_output_dir']}/index.md"
-            link = os.path.relpath(idx_uri, os.path.dirname(top_uri)).replace(os.sep, "/")
-            desc = ""
-            if g.test_mode == "igt":
-                ntests = len(g.test_metas)
-                nsubs = sum(len(t.subtests) for t in g.test_metas.values())
-                desc = f" — {ntests} tests, {nsubs} subtests"
+            link = os.path.relpath(index_uri, os.path.dirname(top_uri)).replace(os.sep, "/")
+            description = ""
+            if source_group.test_mode == "igt":
+                test_count = len(source_group.test_metas)
+                subtest_count = sum(len(test_metadata.subtests) for test_metadata in source_group.test_metas.values())
+                description = f" — {test_count} tests, {subtest_count} subtests"
             else:
-                syms = {n: e for n, e in self._symbols.items() if e.group_title == g.nav_title}
-                desc = f" — {len(syms)} symbols"
-            lines.append(f"- **[{g.nav_title}]({link})** — {nfiles} files{desc}")
+                symbols = {symbol_name: symbol_entry for symbol_name, symbol_entry in self._symbols.items() if symbol_entry.group_title == source_group.nav_title}
+                description = f" — {len(symbols)} symbols"
+            lines.append(f"- **[{source_group.nav_title}]({link})** — {file_count} files{description}")
         lines.append("")
 
         # Embed markdown content from top-level custom_index_pages
         top_pages = list(self.config.get("custom_index_pages", []))
         if top_pages:
             for page_path in top_pages:
-                abspath = page_path
-                if not os.path.isabs(abspath):
+                absolute_path = page_path
+                if not os.path.isabs(absolute_path):
                     candidate = os.path.normpath(os.path.join(self._config_dir, page_path))
                     if os.path.isfile(candidate):
-                        abspath = candidate
-                if os.path.isfile(abspath):
-                    with open(abspath, "r", encoding="utf-8", errors="replace") as f:
-                        content = f.read().strip()
+                        absolute_path = candidate
+                if os.path.isfile(absolute_path):
+                    with open(absolute_path, "r", encoding="utf-8", errors="replace") as source_file:
+                        content = source_file.read().strip()
                     if content:
                         lines += ["---", "", content, ""]
                 else:
@@ -1181,6 +1213,7 @@ background:var(--md-code-bg-color,#f5f5f5);border-radius:3px}
         return "\n".join(lines)
 
     def _mk_index(self, group):
+        """Build a source-group overview and alphabetical symbol index."""
         index_uri = f"{group.output_dir}/index.md"
         bar = self._az_bar(
             group, index_uri=index_uri, current_uri=index_uri, use_directory_urls=self._use_dir_urls
@@ -1200,82 +1233,91 @@ background:var(--md-code-bg-color,#f5f5f5);border-radius:3px}
 
         if group.test_mode == "igt":
             total_tests = len(group.test_metas)
-            total_subs = sum(len(t.subtests) for t in group.test_metas.values())
+            total_subtests = sum(len(test_metadata.subtests) for test_metadata in group.test_metas.values())
             lines += [
                 f"Test documentation generated from C/C++ sources. "
-                f"{total_tests} tests, {total_subs} subtests.",
+                f"{total_tests} tests, {total_subtests} subtests.",
                 "",
             ]
         else:
-            nfiles = len(group.discovered)
-            syms = self._group_symbols(group)
-            nsym = len({n for n in syms if "@" not in n})
-            lines += [f"{nfiles} source files, {nsym} documented symbols.", ""]
+            file_count = len(group.discovered)
+            symbols = self._group_symbols(group)
+            symbol_count = len({symbol_name for symbol_name in symbols if "@" not in symbol_name})
+            lines += [f"{file_count} source files, {symbol_count} documented symbols.", ""]
 
         lines.append(bar)
 
         # Embed markdown content from custom_index_pages (before Source Files)
         if group.custom_index_pages:
             for page_path in group.custom_index_pages:
-                abspath = page_path
-                if not os.path.isabs(abspath):
+                absolute_path = page_path
+                if not os.path.isabs(absolute_path):
                     # Try relative to config dir (project root) first
                     candidate = os.path.normpath(os.path.join(self._config_dir, page_path))
                     if os.path.isfile(candidate):
-                        abspath = candidate
+                        absolute_path = candidate
                     else:
                         # Try relative to source group root
                         candidate = os.path.normpath(os.path.join(group.root, page_path))
                         if os.path.isfile(candidate):
-                            abspath = candidate
+                            absolute_path = candidate
                         else:
-                            abspath = candidate  # will fail below
-                if os.path.isfile(abspath):
-                    with open(abspath, "r", encoding="utf-8", errors="replace") as f:
-                        content = f.read().strip()
+                            absolute_path = candidate  # will fail below
+                if os.path.isfile(absolute_path):
+                    with open(absolute_path, "r", encoding="utf-8", errors="replace") as source_file:
+                        content = source_file.read().strip()
                     if content:
                         lines += ["", content, "", "---", ""]
                 else:
                     log.warning("cdoc: custom_index_pages file not found: %s", page_path)
 
+        self._append_source_file_index(lines, group)
+        self._append_symbol_index(lines, group)
+
+        return "\n".join(lines)
+
+    def _append_source_file_index(self, lines, group):
+        """Append source file tables grouped by their relative directories."""
         by_dir = {}
-        for rel in sorted(group.discovered):
-            d = os.path.dirname(rel).replace(os.sep, "/") or ""
-            by_dir.setdefault(d, []).append(rel)
+        for relative_path in sorted(group.discovered):
+            directory = os.path.dirname(relative_path).replace(os.sep, "/") or ""
+            by_dir.setdefault(directory, []).append(relative_path)
         lines += ["## Source Files", ""]
-        for d in sorted(by_dir):
-            if d:
-                lines += [f"### {d}/", ""]
+        for directory in sorted(by_dir):
+            if directory:
+                lines += [f"### {directory}/", ""]
             if group.test_mode == "igt":
                 lines.append("| File | Test | Subtests | Description |")
                 lines.append("|------|------|----------|-------------|")
             else:
                 lines.append("| File | Symbols |")
                 lines.append("|------|---------|")
-            for rel in by_dir[d]:
-                uri = _source_rel_to_md_uri(rel, group.output_dir)
+            for relative_path in by_dir[directory]:
+                uri = _source_rel_to_md_uri(relative_path, group.output_dir)
                 link = uri[len(group.output_dir) + 1 :]
-                fn = os.path.basename(rel)
+                filename = os.path.basename(relative_path)
                 if group.test_mode == "igt":
-                    tmeta = group.test_metas.get(rel)
-                    tname = tmeta.name if tmeta else fn
-                    nsubs = len(tmeta.subtests) if tmeta else 0
-                    desc = tmeta.fields.get("description", "") if tmeta else ""
-                    if len(desc) > 50:
-                        desc = desc[:47] + "..."
-                    lines.append(f"| [{fn}]({link}) | {tname} | {nsubs} | {desc} |")
+                    test_metadata = group.test_metas.get(relative_path)
+                    test_name = test_metadata.name if test_metadata else filename
+                    subtest_count = len(test_metadata.subtests) if test_metadata else 0
+                    description = test_metadata.fields.get("description", "") if test_metadata else ""
+                    if len(description) > 50:
+                        description = description[:47] + "..."
+                    lines.append(f"| [{filename}]({link}) | {test_name} | {subtest_count} | {description} |")
                 else:
-                    abssrc = os.path.normpath(os.path.join(group.root, rel))
-                    n = len(self._parse(abssrc, group))
+                    absolute_source_path = os.path.normpath(os.path.join(group.root, relative_path))
+                    symbol_count = len(self._parse(absolute_source_path, group))
                     lines.append(
-                        f"| [{fn}]({link}) | {n} documented symbol{'s' if n != 1 else ''} |"
+                        f"| [{filename}]({link}) | {symbol_count} documented symbol{'s' if symbol_count != 1 else ''} |"
                     )
             lines.append("")
 
+    def _append_symbol_index(self, lines, group):
+        """Append the alphabetical index of documented symbols."""
         lines += ["---", "", "## Symbol Index", ""]
-        syms = self._group_symbols(group)
+        symbols = self._group_symbols(group)
         by_letter = {}
-        for name, entry in sorted(syms.items()):
+        for name, entry in sorted(symbols.items()):
             if not name:
                 continue
             if "@" in name or "/" in name:
@@ -1311,14 +1353,13 @@ background:var(--md-code-bg-color,#f5f5f5);border-radius:3px}
                 lines.append(f"- [`{display}`]({page_link}#{entry.anchor}) — {kind_label}")
             lines.append("")
 
-        return "\n".join(lines)
-
     def _mk_test_page(self, abspath, group, tmeta):
-        rel = os.path.relpath(abspath, group.root)
+        """Render IGT test metadata and subtest details for one source file."""
+        relative_path = os.path.relpath(abspath, group.root)
         docs = self._parse(abspath, group)
-        ext = os.path.splitext(abspath)[1]
-        cfg = self._rcfg("cpp" if ext.lower() in _CPP_EXTS else "c")
-        cfg.heading_level = 3
+        extension = os.path.splitext(abspath)[1]
+        render_config = self._rcfg("cpp" if extension.lower() in _CPP_EXTS else "c")
+        render_config.heading_level = 3
 
         page_uri = None
         for uri, (path, _) in self._pages.items():
@@ -1341,7 +1382,7 @@ background:var(--md-code-bg-color,#f5f5f5);border-radius:3px}
             if desc:
                 lines += [desc, ""]
 
-            show_fields = group.test_fields or [k for k in tmeta.fields if k != "description"]
+            show_fields = group.test_fields or [field_name for field_name in tmeta.fields if field_name != "description"]
             if show_fields:
                 lines.append("| Field | Value |")
                 lines.append("|-------|-------|")
@@ -1352,7 +1393,7 @@ background:var(--md-code-bg-color,#f5f5f5);border-radius:3px}
                         lines.append(f"| {label} | {fv} |")
                 lines.append("")
 
-            lines.append(f"Source file: `{rel.replace(os.sep, '/')}`")
+            lines.append(f"Source file: `{relative_path.replace(os.sep, '/')}`")
             lines.append("")
             lines.append(bar)
             lines.append("---")
@@ -1369,49 +1410,16 @@ background:var(--md-code-bg-color,#f5f5f5);border-radius:3px}
                     "<thead><tr>" "<th>TC (Subtest)</th>" f"<th>{col2_header}</th>" "</tr></thead>"
                 )
                 lines.append("<tbody>")
-                for sub in sorted(tmeta.subtests, key=lambda s: s.name.lower()):
-                    sdesc = sub.fields.get("description", "")
-                    is_dynamic = sub.fields.get("dynamic") == "true"
-                    extra = {
-                        k: v for k, v in sub.fields.items() if k not in ("description", "dynamic")
-                    }
-
-                    # TC cell: name + extra fields
-                    tc_parts = [f'<a id="subtest-{sub.name}"></a>', f"<strong>{sub.name}</strong>"]
-                    if not show_steps and sdesc:
-                        # Description goes in col2, not in TC cell
-                        pass
-                    elif sdesc:
-                        tc_parts.append(f"<br><em>{sdesc}</em>")
-                    for k, v in extra.items():
-                        label = k.replace("_", " ").title()
-                        tc_parts.append(f"<br><small><strong>{label}:</strong> {v}</small>")
-                    if is_dynamic:
-                        tc_parts.append(
-                            "<br><small><em>Dynamic subtest — names generated at runtime.</em></small>"
-                        )
-                    tc_html = "".join(tc_parts)
-
-                    # Col2 cell: steps or description
-                    if show_steps:
-                        if sub.steps:
-                            col2_html = _render_steps_html(sub.steps)
-                        elif sdesc:
-                            col2_html = f"<ol><li>{sdesc}</li></ol>"
-                        else:
-                            col2_html = "<em>No steps extracted.</em>"
-                    else:
-                        col2_html = sdesc if sdesc else "<em>No description.</em>"
-
-                    lines.append(f"<tr><td>{tc_html}</td><td>{col2_html}</td></tr>")
+                for subtest in sorted(tmeta.subtests, key=lambda item: item.name.lower()):
+                    lines.append(self._render_subtest_row(subtest, show_steps))
 
                 lines.append("</tbody></table>")
                 lines.append("")
                 lines.append("")
         else:
-            lines.append(f"# {os.path.basename(rel)}")
+            lines.append(f"# {os.path.basename(relative_path)}")
             lines.append("")
-            lines.append(f"Source file: `{rel.replace(os.sep, '/')}`")
+            lines.append(f"Source file: `{relative_path.replace(os.sep, '/')}`")
             lines.append("")
             lines.append(bar)
             lines.append("---")
@@ -1420,9 +1428,43 @@ background:var(--md-code-bg-color,#f5f5f5);border-radius:3px}
         if docs and not tmeta:
             lines.append("## Functions & Symbols")
             lines.append("")
-            lines.append(render_docs(docs, cfg))
+            lines.append(render_docs(docs, render_config))
 
         return "\n".join(lines)
+
+    def _render_subtest_row(self, subtest, show_steps):
+        """Render the test-case cell and its steps or description cell."""
+        subtest_description = subtest.fields.get("description", "")
+        is_dynamic = subtest.fields.get("dynamic") == "true"
+        extra = {
+            field_name: field_value for field_name, field_value in subtest.fields.items() if field_name not in ("description", "dynamic")
+        }
+
+        # TC cell: name + extra fields
+        test_case_parts = [f'<a id="subtest-{subtest.name}"></a>', f"<strong>{subtest.name}</strong>"]
+        if show_steps and subtest_description:
+            test_case_parts.append(f"<br><em>{subtest_description}</em>")
+        for field_name, field_value in extra.items():
+            label = field_name.replace("_", " ").title()
+            test_case_parts.append(f"<br><small><strong>{label}:</strong> {field_value}</small>")
+        if is_dynamic:
+            test_case_parts.append(
+                "<br><small><em>Dynamic subtest — names generated at runtime.</em></small>"
+            )
+        test_case_html = "".join(test_case_parts)
+
+        # Col2 cell: steps or description
+        if show_steps:
+            if subtest.steps:
+                details_html = _render_steps_html(subtest.steps)
+            elif subtest_description:
+                details_html = f"<ol><li>{subtest_description}</li></ol>"
+            else:
+                details_html = "<em>No steps extracted.</em>"
+        else:
+            details_html = subtest_description if subtest_description else "<em>No description.</em>"
+
+        return f"<tr><td>{test_case_html}</td><td>{details_html}</td></tr>"
 
     def _mk_group_page(self, group, field_name, current_uri):
         index_uri = f"{group.output_dir}/index.md"
@@ -1470,28 +1512,28 @@ background:var(--md-code-bg-color,#f5f5f5);border-radius:3px}
     def _is_subtest_field(self, group, field_name):
         """Check if field_name is primarily a subtest-level field."""
         test_hits = 0
-        sub_hits = 0
-        for rel, tmeta in group.test_metas.items():
-            if self._get_field(tmeta.fields, field_name) is not None:
+        subtest_hits = 0
+        for relative_path, test_metadata in group.test_metas.items():
+            if self._get_field(test_metadata.fields, field_name) is not None:
                 test_hits += 1
-            for sub in tmeta.subtests:
+            for sub in test_metadata.subtests:
                 if self._get_field(sub.fields, field_name) is not None:
-                    sub_hits += 1
-        return sub_hits > test_hits
+                    subtest_hits += 1
+        return subtest_hits > test_hits
 
     def _render_test_group_page(self, group, field_name):
         """Group page where field is at the test level (category, mega_feature, etc.)."""
         lines = []
         grouped = {}
         total_tests = 0
-        total_subs = 0
-        for rel, tmeta in group.test_metas.items():
+        total_subtests = 0
+        for relative_path, tmeta in group.test_metas.items():
             value = self._get_field(tmeta.fields, field_name, "Uncategorized")
-            grouped.setdefault(value, []).append((rel, tmeta))
+            grouped.setdefault(value, []).append((relative_path, tmeta))
             total_tests += 1
-            total_subs += len(tmeta.subtests)
+            total_subtests += len(tmeta.subtests)
 
-        lines += [f"{total_tests} tests, {total_subs} subtests.", "", "---", ""]
+        lines += [f"{total_tests} tests, {total_subtests} subtests.", "", "---", ""]
 
         for value in sorted(grouped.keys()):
             entries = grouped[value]
@@ -1500,8 +1542,8 @@ background:var(--md-code-bg-color,#f5f5f5);border-radius:3px}
             lines.append("")
             lines.append(f"*{len(entries)} tests, {sub_count} subtests*")
             lines.append("")
-            for rel, tmeta in sorted(entries, key=lambda x: x[1].name.lower()):
-                uri = _source_rel_to_md_uri(rel, group.output_dir)
+            for relative_path, tmeta in sorted(entries, key=lambda x: x[1].name.lower()):
+                uri = _source_rel_to_md_uri(relative_path, group.output_dir)
                 link = uri[len(group.output_dir) + 1 :]
                 test_desc = self._get_field(tmeta.fields, "description", "")
                 lines.append(f"### [{tmeta.name}]({link}#test-{tmeta.name})")
@@ -1512,11 +1554,11 @@ background:var(--md-code-bg-color,#f5f5f5);border-radius:3px}
                 if tmeta.subtests:
                     lines.append("| Subtest | Description |")
                     lines.append("|---------|-------------|")
-                    for sub in sorted(tmeta.subtests, key=lambda s: s.name.lower()):
-                        sdesc = sub.fields.get("description", "")
-                        if len(sdesc) > 80:
-                            sdesc = sdesc[:77] + "..."
-                        lines.append(f"| [{sub.name}]({link}#subtest-{sub.name})" f" | {sdesc} |")
+                    for sub in sorted(tmeta.subtests, key=lambda subtest: subtest.name.lower()):
+                        subtest_description = sub.fields.get("description", "")
+                        if len(subtest_description) > 80:
+                            subtest_description = subtest_description[:77] + "..."
+                        lines.append(f"| [{sub.name}]({link}#subtest-{sub.name})" f" | {subtest_description} |")
                     lines.append("")
                 else:
                     lines.append("*No subtests.*")
@@ -1528,15 +1570,15 @@ background:var(--md-code-bg-color,#f5f5f5);border-radius:3px}
         """Group page where field is at the subtest level (functionality, etc.)."""
         lines = []
         grouped = {}
-        total_subs = 0
-        for rel, tmeta in group.test_metas.items():
-            for sub in tmeta.subtests:
+        total_subtests = 0
+        for relative_path, test_metadata in group.test_metas.items():
+            for sub in test_metadata.subtests:
                 value = self._get_field(sub.fields, field_name, "Uncategorized")
-                grouped.setdefault(value, []).append((rel, tmeta, sub))
-                total_subs += 1
+                grouped.setdefault(value, []).append((relative_path, test_metadata, sub))
+                total_subtests += 1
 
         total_groups = len(grouped)
-        lines += [f"{total_groups} groups, {total_subs} subtests.", "", "---", ""]
+        lines += [f"{total_groups} groups, {total_subtests} subtests.", "", "---", ""]
 
         for value in sorted(grouped.keys()):
             entries = grouped[value]
@@ -1546,32 +1588,33 @@ background:var(--md-code-bg-color,#f5f5f5);border-radius:3px}
             lines.append("")
             # Group entries by test
             by_test = {}
-            for rel, tmeta, sub in entries:
-                by_test.setdefault((rel, tmeta.name), (tmeta, []))[1].append(sub)
-            for (rel, tname), (tmeta, subs) in sorted(
+            for relative_path, test_metadata, sub in entries:
+                by_test.setdefault((relative_path, test_metadata.name), (test_metadata, []))[1].append(sub)
+            for (relative_path, test_name), (test_metadata, subtests) in sorted(
                 by_test.items(), key=lambda x: x[0][1].lower()
             ):
-                uri = _source_rel_to_md_uri(rel, group.output_dir)
+                uri = _source_rel_to_md_uri(relative_path, group.output_dir)
                 link = uri[len(group.output_dir) + 1 :]
-                lines.append(f"### [{tmeta.name}]({link}#test-{tmeta.name})")
+                lines.append(f"### [{test_metadata.name}]({link}#test-{test_metadata.name})")
                 lines.append("")
                 lines.append("| Subtest | Description |")
                 lines.append("|---------|-------------|")
-                for sub in sorted(subs, key=lambda s: s.name.lower()):
-                    desc = sub.fields.get("description", "")
-                    if len(desc) > 80:
-                        desc = desc[:77] + "..."
-                    lines.append(f"| [{sub.name}]({link}#subtest-{sub.name})" f" | {desc} |")
+                for sub in sorted(subtests, key=lambda subtest: subtest.name.lower()):
+                    description = sub.fields.get("description", "")
+                    if len(description) > 80:
+                        description = description[:77] + "..."
+                    lines.append(f"| [{sub.name}]({link}#subtest-{sub.name})" f" | {description} |")
                 lines.append("")
 
         return lines
 
     def _parse(self, filepath, group=None):
-        abspath = os.path.normpath(filepath)
-        if abspath in self._cache:
-            return self._cache[abspath]
-        if not os.path.isfile(abspath):
-            log.error("cdoc: file not found: %s", abspath)
+        """Read cached documentation or parse the file with the configured backend."""
+        absolute_path = os.path.normpath(filepath)
+        if absolute_path in self._cache:
+            return self._cache[absolute_path]
+        if not os.path.isfile(absolute_path):
+            log.error("cdoc: file not found: %s", absolute_path)
             return []
 
         clang_args = group.clang_args if group else self.config["clang_args"]
@@ -1584,34 +1627,35 @@ background:var(--md-code-bg-color,#f5f5f5);border-radius:3px}
 
         if use_clang:
             try:
-                docs = parse_file(abspath, clang_args=clang_args)
+                docs = parse_file(absolute_path, clang_args=clang_args)
             except Exception as exc:
                 if self.config["fallback_parser"]:
                     log.debug(
                         "cdoc: clang failed on %s (%s), trying regex",
-                        abspath,
+                        absolute_path,
                         exc,
                     )
                     need_fallback = True
                 else:
-                    log.error("cdoc: parse error %s: %s", abspath, exc)
+                    log.error("cdoc: parse error %s: %s", absolute_path, exc)
 
         if need_fallback and (use_regex or self.config["fallback_parser"]):
             try:
-                docs = parse_file_regex(abspath)
+                docs = parse_file_regex(absolute_path)
             except Exception as exc:
-                log.error("cdoc: regex fallback failed for %s: %s", abspath, exc)
+                log.error("cdoc: regex fallback failed for %s: %s", absolute_path, exc)
                 docs = []
 
         self._convert_comments(docs)
-        self._cache[abspath] = docs
+        self._cache[absolute_path] = docs
         return docs
 
     def _resolve_file(self, path):
+        """Resolve a configured source path against the source roots."""
         if os.path.isabs(path):
             return path
-        for g in self._groups:
-            full = os.path.normpath(os.path.join(g.root, path))
+        for source_group in self._groups:
+            full = os.path.normpath(os.path.join(source_group.root, path))
             if os.path.isfile(full):
                 return full
         if self._groups:
@@ -1619,26 +1663,27 @@ background:var(--md-code-bg-color,#f5f5f5);border-radius:3px}
         return os.path.normpath(path)
 
     def _handle_directive(self, match, page):
+        """Expand one cdoc directive into generated Markdown."""
         domain = match.group("domain")
         directive = match.group("directive")
-        opts = {}
-        for m in _OPTION_RE.finditer(match.group("body")):
-            opts[m.group(1)] = m.group(2).strip()
-        fpath = opts.get("file", "")
-        if not fpath:
+        options = {}
+        for option_match in _OPTION_RE.finditer(match.group("body")):
+            options[option_match.group(1)] = option_match.group(2).strip()
+        file_path = options.get("file", "")
+        if not file_path:
             return f"<!-- cdoc: missing :file: for {domain}:{directive} -->\n"
-        docs = self._parse(self._resolve_file(fpath))
-        cfg = self._rcfg(domain)
-        if "heading_level" in opts:
+        docs = self._parse(self._resolve_file(file_path))
+        render_config = self._rcfg(domain)
+        if "heading_level" in options:
             try:
-                cfg.heading_level = int(opts["heading_level"])
+                render_config.heading_level = int(options["heading_level"])
             except ValueError:
                 pass
-        if "members" in opts:
-            cfg.members = opts["members"].lower() in ("true", "yes", "1")
+        if "members" in options:
+            render_config.members = options["members"].lower() in ("true", "yes", "1")
         if directive == "autodoc":
-            return render_autodoc(docs, cfg, title=opts.get("title"))
-        name = opts.get("name", "")
+            return render_autodoc(docs, render_config, title=options.get("title"))
+        name = options.get("name", "")
         if not name:
             return f"<!-- cdoc: missing :name: for {domain}:{directive} -->\n"
-        return render_single(docs, name, kind=_DIRECTIVE_KIND_MAP.get(directive), cfg=cfg)
+        return render_single(docs, name, kind=_DIRECTIVE_KIND_MAP.get(directive), cfg=render_config)

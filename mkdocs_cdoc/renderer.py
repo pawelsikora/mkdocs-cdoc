@@ -47,11 +47,13 @@ _KIND_ANCHOR_PREFIX = {
 
 
 def anchor_id(doc):
+    """Build the stable HTML anchor for a documented symbol."""
     prefix = _KIND_ANCHOR_PREFIX.get(doc.kind, "sym")
     return f"{prefix}-{doc.name}"
 
 
 class RenderConfig:
+    """Options controlling the appearance of generated documentation."""
     def __init__(
         self,
         *,
@@ -83,21 +85,122 @@ def _source_link(doc, cfg):
     return f" [[source]({uri})]"
 
 
+def _extract_appendix(comment: str) -> tuple[str, str]:
+    """Separate HowTo and Notes from the body and render their appendix."""
+    appendix_markdown = ""
+    if "<!-- APPENDIX_START -->" in comment:
+        before_appendix, _, appendix_rest = comment.partition("<!-- APPENDIX_START -->")
+        appendix_block, _, _ = appendix_rest.partition("<!-- APPENDIX_END -->")
+        comment = before_appendix.rstrip()
+
+        howto_text = ""
+        notes_text = ""
+        if "<!-- HOWTO_START -->" in appendix_block:
+            _, _, rest = appendix_block.partition("<!-- HOWTO_START -->")
+            howto_text, _, appendix_block = rest.partition("<!-- HOWTO_END -->")
+            howto_text = howto_text.strip()
+        if "<!-- NOTES_START -->" in appendix_block:
+            _, _, rest = appendix_block.partition("<!-- NOTES_START -->")
+            notes_text, _, _ = rest.partition("<!-- NOTES_END -->")
+            notes_text = notes_text.strip()
+
+        if howto_text or notes_text:
+            appendix_parts = ["", "<!-- APPENDIX_RENDER_START -->"]
+            if howto_text:
+                appendix_parts += ["**How To:**", "", howto_text, ""]
+            if notes_text:
+                # Render as MkDocs Material warning admonition
+                appendix_parts.append("")
+                appendix_parts.append('!!! warning "Note"')
+                for note_line in notes_text.split("\n"):
+                    appendix_parts.append(f"    {note_line}")
+                appendix_parts.append("")
+            appendix_parts.append("<!-- APPENDIX_RENDER_END -->")
+            appendix_markdown = "\n".join(appendix_parts)
+
+    return comment, appendix_markdown
+
+
+def _render_example_card(label: str, ex_text: str) -> str:
+    """Extract fenced code and escape HTML before building an example card."""
+    code_lines = []
+    in_fence = False
+    fence_language = "c"
+    for line in ex_text.split("\n"):
+        if line.strip().startswith("```") and not in_fence:
+            in_fence = True
+            fence_language = line.strip()[3:].strip() or "c"
+            continue
+        if line.strip().startswith("```") and in_fence:
+            in_fence = False
+            continue
+        if in_fence:
+            code_lines.append(line)
+    code_text = "\n".join(code_lines)
+    code_text = (
+        code_text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    )
+    card = (
+        f'<div class="hm-example">'
+        f'<span class="hm-example-label">{label}</span>'
+        f'<pre><code class="language-{fence_language}">{code_text}</code></pre>'
+        f"</div>"
+    )
+    return card
+
+
+def _render_example_sections(comment: str) -> list[str]:
+    """Render example cards first, then the remaining documentation body."""
+    parts = []
+    if "<!-- EXAMPLE_START" in comment:
+        _EX_SPLIT_RE = re.compile(
+            r"<!-- EXAMPLE_START(?::([^>]*))? -->(.*?)<!-- EXAMPLE_END -->", re.DOTALL
+        )
+        examples = []
+        last_end = 0
+        body_parts = []
+        for example_match in _EX_SPLIT_RE.finditer(comment):
+            before = comment[last_end : example_match.start()].strip()
+            if before:
+                body_parts.append(before)
+            label = example_match.group(1) or "Example"
+            example_text = example_match.group(2).strip()
+            examples.append((label, example_text))
+            last_end = example_match.end()
+        trailing = comment[last_end:].strip()
+        if trailing:
+            body_parts.append(trailing)
+
+        example_cards = []
+        for label, example_text in examples:
+            example_cards.append(_render_example_card(label, example_text))
+
+        for card in example_cards:
+            parts += [card, ""]
+        for body_part in body_parts:
+            parts += [body_part, ""]
+    else:
+        parts += [comment, ""]
+
+    return parts
+
+
 def render_doc(doc, cfg=None):
+    """Render a symbol, its comment, optional source link, and child symbols."""
     if cfg is None:
         cfg = RenderConfig()
 
     parts = []
     label = _KIND_LABELS.get(doc.kind, "")
-    htxt = f"`{doc.name}`" if doc.name else "Documentation"
+    heading_text = f"`{doc.name}`" if doc.name else "Documentation"
     if label:
-        htxt = f"{label}: {htxt}"
-    htxt += _source_link(doc, cfg)
+        heading_text = f"{label}: {heading_text}"
+    heading_text += _source_link(doc, cfg)
 
-    aid = anchor_id(doc)
-    parts.append(f'<a id="{aid}"></a>')
+    symbol_anchor = anchor_id(doc)
+    parts.append(f'<a id="{symbol_anchor}"></a>')
     parts.append("")
-    parts.append(_heading(htxt, cfg.heading_level))
+    parts.append(_heading(heading_text, cfg.heading_level))
     parts.append("")
 
     if doc.signature and cfg.signature_style == "code":
@@ -107,98 +210,13 @@ def render_doc(doc, cfg=None):
     if cfg.convert_rst:
         comment = rst_to_markdown(comment, doc=doc)
     if comment:
-        # Extract appendix section (HowTo / Notes) before other processing
-        appendix_md = ""
-        if "<!-- APPENDIX_START -->" in comment:
-            before_appendix, _, appendix_rest = comment.partition("<!-- APPENDIX_START -->")
-            appendix_block, _, _ = appendix_rest.partition("<!-- APPENDIX_END -->")
-            comment = before_appendix.rstrip()
-
-            howto_text = ""
-            notes_text = ""
-            if "<!-- HOWTO_START -->" in appendix_block:
-                _, _, rest = appendix_block.partition("<!-- HOWTO_START -->")
-                howto_text, _, appendix_block = rest.partition("<!-- HOWTO_END -->")
-                howto_text = howto_text.strip()
-            if "<!-- NOTES_START -->" in appendix_block:
-                _, _, rest = appendix_block.partition("<!-- NOTES_START -->")
-                notes_text, _, _ = rest.partition("<!-- NOTES_END -->")
-                notes_text = notes_text.strip()
-
-            if howto_text or notes_text:
-                ap_parts = ["", "<!-- APPENDIX_RENDER_START -->"]
-                if howto_text:
-                    ap_parts += ["**How To:**", "", howto_text, ""]
-                if notes_text:
-                    # Render as MkDocs Material warning admonition
-                    ap_parts.append("")
-                    ap_parts.append('!!! warning "Note"')
-                    for nline in notes_text.split("\n"):
-                        ap_parts.append(f"    {nline}")
-                    ap_parts.append("")
-                ap_parts.append("<!-- APPENDIX_RENDER_END -->")
-                appendix_md = "\n".join(ap_parts)
-
-        # Extract all example blocks and render as cards
-        if "<!-- EXAMPLE_START" in comment:
-            _EX_SPLIT_RE = re.compile(
-                r"<!-- EXAMPLE_START(?::([^>]*))? -->(.*?)<!-- EXAMPLE_END -->", re.DOTALL
-            )
-            examples = []
-            last_end = 0
-            body_parts = []
-            for m in _EX_SPLIT_RE.finditer(comment):
-                before = comment[last_end : m.start()].strip()
-                if before:
-                    body_parts.append(before)
-                label = m.group(1) or "Example"
-                ex_text = m.group(2).strip()
-                examples.append((label, ex_text))
-                last_end = m.end()
-            trailing = comment[last_end:].strip()
-            if trailing:
-                body_parts.append(trailing)
-
-            example_cards = []
-            for label, ex_text in examples:
-                code_lines = []
-                in_fence = False
-                fence_lang = "c"
-                for line in ex_text.split("\n"):
-                    if line.strip().startswith("```") and not in_fence:
-                        in_fence = True
-                        fence_lang = line.strip()[3:].strip() or "c"
-                        continue
-                    if line.strip().startswith("```") and in_fence:
-                        in_fence = False
-                        continue
-                    if in_fence:
-                        code_lines.append(line)
-                code_text = "\n".join(code_lines)
-                code_text = (
-                    code_text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-                )
-                card = (
-                    f'<div class="hm-example">'
-                    f'<span class="hm-example-label">{label}</span>'
-                    f'<pre><code class="language-{fence_lang}">{code_text}</code></pre>'
-                    f"</div>"
-                )
-                example_cards.append(card)
-
-            for card in example_cards:
-                parts += [card, ""]
-            for bp in body_parts:
-                parts += [bp, ""]
-        else:
-            parts += [comment, ""]
-
-        # Append the appendix (HowTo / Notes) after the main content
-        if appendix_md:
-            parts.append(appendix_md)
+        comment, appendix_markdown = _extract_appendix(comment)
+        parts.extend(_render_example_sections(comment))
+        if appendix_markdown:
+            parts.append(appendix_markdown)
 
     if cfg.members and doc.members:
-        mcfg = RenderConfig(
+        member_config = RenderConfig(
             heading_level=cfg.heading_level + 1,
             show_source_link=cfg.show_source_link,
             source_uri=cfg.source_uri,
@@ -208,18 +226,20 @@ def render_doc(doc, cfg=None):
             language=cfg.language,
         )
         for member in doc.members:
-            parts.append(render_doc(member, mcfg))
+            parts.append(render_doc(member, member_config))
 
     return "\n".join(parts)
 
 
 def render_docs(docs, cfg=None):
+    """Render multiple symbols separated by Markdown horizontal rules."""
     if cfg is None:
         cfg = RenderConfig()
-    return "\n---\n\n".join(render_doc(d, cfg) for d in docs)
+    return "\n---\n\n".join(render_doc(doc, cfg) for doc in docs)
 
 
 def render_autodoc(docs, cfg=None, *, title=None):
+    """Render a collection of symbols with an optional page heading."""
     if cfg is None:
         cfg = RenderConfig()
     parts = []
@@ -230,6 +250,7 @@ def render_autodoc(docs, cfg=None, *, title=None):
 
 
 def render_single(docs, name, kind=None, cfg=None):
+    """Render the first symbol or member matching the requested name and kind."""
     if cfg is None:
         cfg = RenderConfig()
     for doc in docs:

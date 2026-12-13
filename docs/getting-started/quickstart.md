@@ -77,3 +77,7 @@ Each group gets its own overview page and A–Z index. A top-level "API Referenc
 - [Single-source configuration](../configuration/single-source.md) — all options for simple projects
 - [Multi-source configuration](../configuration/multi-source.md) — options for multi-group setups
 - [Cross-references](../features/cross-references.md) — linking between symbols and pages
+
+## Using Zensical instead of MkDocs
+
+For standalone Markdown generation and Zensical builds, see [Standalone Cdoc and Zensical](zensical.md).

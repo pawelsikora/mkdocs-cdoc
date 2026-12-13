@@ -63,6 +63,45 @@ plugins:
       convert_gtkdoc: true
 ```
 
+## Standalone CLI and Zensical
+
+Cdoc can also run as an independent documentation generator. It produces Markdown, a navigation fragment and a staged site configuration before Zensical builds the website. No MkDocs plugin is needed for this workflow.
+
+Install from a checkout containing the standalone CLI, using Python 3.11 or newer:
+
+```bash
+python -m pip install -e '.[zensical,clang]'
+```
+
+In your C/C++ project, create `cdoc.toml`:
+
+```toml
+[cdoc]
+source_root = "src"
+parser = "auto"
+autodoc = true
+autodoc_output_dir = "api_reference"
+autodoc_nav_title = "API Reference"
+```
+
+Keep your existing `zensical.toml`. If using explicit `[project]` navigation, add `{ "API Reference" = [] }` to its `nav` array as a placeholder.
+
+Run from the root of the C/C++ project:
+
+```bash
+cdoc generate \
+    --config zensical.toml \
+    --cdoc-config cdoc.toml \
+    --output .build/igt-docs
+
+zensical build -f .build/igt-docs/zensical.toml
+zensical serve -f .build/igt-docs/zensical.toml
+```
+
+Cdoc generates `.build/igt-docs/cdoc.nav.toml` and merges its navigation into the staged `zensical.toml`. The original documentation and configuration remain unchanged. The output directory must be new; choose another directory or remove the previous generated stage before regenerating.
+
+For IGT configuration, navigation merging, and troubleshooting, see the [Standalone Cdoc and Zensical guide](docs/getting-started/zensical.md).
+
 ## Documentation
 
 | Topic | Description |

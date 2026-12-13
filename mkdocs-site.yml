@@ -58,6 +58,7 @@ nav:
   - Getting Started:
     - Installation: getting-started/installation.md
     - Quick Start: getting-started/quickstart.md
+    - Standalone CLI and Zensical: getting-started/zensical.md
   - Configuration:
     - Single-Source Setup: configuration/single-source.md
     - Multi-Source Setup: configuration/multi-source.md

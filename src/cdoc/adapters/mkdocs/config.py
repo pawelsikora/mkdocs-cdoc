@@ -1,0 +1,35 @@
+"""Legacy MkDocs plugin configuration schema."""
+from mkdocs.config import config_options
+from mkdocs.config.base import Config as MkDocsConfig
+
+class CdocConfig(MkDocsConfig):
+    """MkDocs configuration schema for the cdoc plugin."""
+    source_root = config_options.Type(str, default="")
+    clang_args = config_options.Type(list, default=[])
+    sources = config_options.Type(list, default=[])
+    heading_level = config_options.Type(int, default=2)
+    show_source_link = config_options.Type(bool, default=False)
+    source_uri = config_options.Type(str, default="")
+    members = config_options.Type(bool, default=True)
+    signature_style = config_options.Type(str, default="code")
+    convert_rst = config_options.Type(bool, default=True)
+    convert_gtkdoc = config_options.Type(bool, default=False)
+    auto_xref = config_options.Type(bool, default=True)
+    language = config_options.Type(str, default="c")
+    parser = config_options.Type(str, default="auto")
+    fallback_parser = config_options.Type(bool, default=True)
+    autodoc = config_options.Type(bool, default=True)
+    autodoc_output_dir = config_options.Type(str, default="API Reference")
+    autodoc_nav_title = config_options.Type(str, default="API Reference")
+    autodoc_extensions = config_options.Type(list, default=[".c", ".h"])
+    autodoc_exclude = config_options.Type(list, default=[])
+    autodoc_index = config_options.Type(bool, default=True)
+    custom_index_pages = config_options.Type(list, default=[])
+    autodoc_pages = config_options.Type(list, default=[])
+    project_name = config_options.Type(str, default="")
+    version_file = config_options.Type(str, default="")
+    test_mode = config_options.Type(str, default="")
+    test_group_by = config_options.Type(list, default=[])
+    test_fields = config_options.Type(list, default=[])
+    appendix_code_usages = config_options.Type(bool, default=False)
+    extract_test_steps = config_options.Type(bool, default=False)

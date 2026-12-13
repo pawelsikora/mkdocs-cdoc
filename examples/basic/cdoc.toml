@@ -1,0 +1,4 @@
+[cdoc]
+source_root = "csrc"
+parser = "regex"
+autodoc_output_dir = "api"

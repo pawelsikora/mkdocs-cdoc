@@ -1,0 +1,10 @@
+site_name: Cdoc portable example
+nav:
+  - Home: index.md
+  - API Reference: []
+plugins:
+  - search
+  - cdoc:
+      source_root: csrc
+      parser: regex
+      autodoc_output_dir: api
